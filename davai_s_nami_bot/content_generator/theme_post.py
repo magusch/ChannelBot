@@ -10,6 +10,7 @@ import json
 import logging
 import re
 from datetime import datetime, time as dt_time, timedelta, timezone
+from time import monotonic
 
 from . import crud
 from . import themes
@@ -793,6 +794,74 @@ def _event_payload(events):
     ]
 
 
+def _review_theme_pool(filter_set, params, pool):
+    """Review every candidate before choosing or saving any of them."""
+    cfg = settings.content_generator or {}
+    enabled = params.get(
+        "review_enabled", cfg.get("theme_review_enabled", city_context.current_city() == "spb")
+    )
+    if not enabled or not pool:
+        return pool
+
+    candidates = [
+        {
+            "ref": i,
+            "title": e.get("title") or "",
+            "description": themes.shorten(
+                (e.get("prepared_text") or e.get("full_text") or "").strip(), 600
+            ),
+            "source_description": themes.shorten((e.get("full_text") or "").strip(), 1400),
+        }
+        for i, e in enumerate(pool, 1)
+    ]
+    broad = str(params.get("selection") or "semantic").lower() == "feed"
+    prompt = theme_prompts.review_contract(
+        filter_set["name"], params.get("semantic_query") or "", candidates,
+        broad=broad, extra_rules=params.get("review_rules") or "",
+    )
+    started = monotonic()
+    try:
+        raw = AIHelper(cfg.get("ai_model_name"), task="digest").generate_text(
+            "Ты редактор афиши. Отвечай только JSON.", prompt,
+            max_tokens=5000, require_complete=True,
+        )
+        text = (raw or "").strip()
+        if text.startswith("```") and "\n" in text:
+            text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        rows = json.loads(text)["events"]
+        if not isinstance(rows, list) or len(rows) != len(pool):
+            raise ValueError("review did not cover the pool")
+        verdicts = {}
+        for row in rows:
+            ref = row["ref"]
+            fit = row["fit"]
+            if type(ref) is not int or ref < 1 or ref > len(pool) or ref in verdicts:
+                raise ValueError("invalid or duplicate review ref")
+            if fit not in ("yes", "no", "unsure"):
+                raise ValueError("invalid review verdict")
+            verdicts[ref] = fit
+        if len(verdicts) != len(pool):
+            raise ValueError("review did not cover the pool")
+    except Exception as exc:
+        log.warning("Theme review failed for %r: %s", filter_set.get("name"), exc)
+        return None
+
+    if broad:
+        ordered = [pool[row["ref"] - 1] for row in rows if row["fit"] != "no"]
+    else:
+        ordered = [
+            event for fit in ("yes", "unsure")
+            for i, event in enumerate(pool, 1) if verdicts[i] == fit
+        ]
+    counts = {fit: list(verdicts.values()).count(fit) for fit in ("yes", "no", "unsure")}
+    rejected = [pool[i - 1].get("id") for i, fit in verdicts.items() if fit == "no"]
+    log.info(
+        "Theme review %r counts=%s rejected_ids=%s seconds=%.1f",
+        filter_set.get("name"), counts, rejected, monotonic() - started,
+    )
+    return ordered
+
+
 _SALVAGE_COMMENT_RE = re.compile(
     r'\{\s*"id"\s*:\s*(\d+)\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}'
 )
@@ -1111,12 +1180,14 @@ def render_rich_post(
             themes_rich.render_prose_paragraphs("\n\n".join(raw_paragraphs), shown)
         )
         if paragraphs:
+            kept = [e for e in shown if e.get("id") in set(used_ids)]
             body, photos = themes_rich.build_prose(
                 heading, emoji, paragraphs, photos_by_paragraph, intro=intro,
                 max_photos=max_photos,
                 photos_mode=str(params.get("photos") or "each").lower(),
             )
-            kept = [e for e in shown if e.get("id") in set(used_ids)]
+            if str(params.get("photos") or "each").lower() == "collage":
+                photos = [url for url in (themes_rich.event_photo_url(e) for e in kept) if url]
         else:
             log.warning("Theme post: empty prose, falling back to the detailed layout")
             layout = themes.LAYOUT_DETAILED
@@ -1216,6 +1287,16 @@ def build_theme_post(
         params, recent_ids=recent_ids, today=target_date,
         blocked_places=_blocked_places(params),
     )
+
+    reviewed = _review_theme_pool(filter_set, params, pool)
+    if reviewed is None:
+        return {
+            "status": "theme_review_failed",
+            "filter_set_id": filter_set["id"],
+            "theme": filter_set["name"],
+        }
+    if reviewed is not pool:
+        shown, pool = _pick_shown_fresh(reviewed, params)
 
     tail_count = max(int(params.get("tail") or 0), 0)
     tail_events = themes.remaining_events(pool, shown, tail_count)

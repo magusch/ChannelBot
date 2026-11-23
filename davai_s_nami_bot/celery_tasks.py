@@ -1820,7 +1820,7 @@ def schedule_theme_post(
                 result = theme_post.build_theme_post(
                     target_date=slot.date(), exclude_filter_ids=tried, slot_hour=slot.hour
                 )
-                if result.get('status') == 'ok' or not result.get('filter_set_id'):
+                if result.get('status') in ('ok', 'theme_review_failed') or not result.get('filter_set_id'):
                     break
                 log.info(
                     f"Theme post planner: {slot.date()} — theme "

@@ -41,7 +41,7 @@ class AIHelper:
         """``task`` (channel / api / digest) picks ``ai_model_<task>`` and
         ``<provider>_model_<task>`` params when set, else the shared ones."""
         dsn_param = DSNParameters()
-        self.perplexity_helper = PerplexityHelper(dsn_param)
+        self.perplexity_helper = PerplexityHelper(dsn_param, task)
         self.openai_helper = OpenAIHelper(dsn_param, task)
         self.claude_helper = ClaudeHelper(dsn_param, task)
         self.gemini_helper = GeminiHelper(dsn_param, task)
@@ -107,7 +107,10 @@ class AIHelper:
             )
         return merge_editorial_result(event, ai_event)
 
-    def generate_text(self, system_prompt: str, user_prompt: str, temperature: float = 0.7, max_tokens: int = 2000) -> str:
+    def generate_text(
+        self, system_prompt: str, user_prompt: str, temperature: float = 0.7,
+        max_tokens: int = 2000, require_complete: bool = False,
+    ) -> str:
         """Universal text generation using the current model.
 
         Works with any provider (Claude, OpenAI, Gemini, Perplexity).
@@ -117,6 +120,11 @@ class AIHelper:
         model_name = self.models[self.current_model_index][0]
         log.info(f"generate_text: using provider={model_name}")
 
+        if isinstance(model, PerplexityHelper):
+            return model.generate_text(
+                system_prompt, user_prompt,
+                max_tokens=max_tokens, require_complete=require_complete,
+            )
         if isinstance(model, ClaudeHelper):
             message = model.client.messages.create(
                 model=model.claude_model,
@@ -126,11 +134,13 @@ class AIHelper:
             )
             log.info(f"generate_text: Claude stop_reason={message.stop_reason}, "
                      f"usage=in:{message.usage.input_tokens}/out:{message.usage.output_tokens}")
-            if message.stop_reason == 'max_tokens':
-                log.warning("generate_text: response was truncated (max_tokens reached)")
+            if message.stop_reason not in ('end_turn', 'stop_sequence', None):
+                log.warning("generate_text: incomplete response (stop_reason=%s)", message.stop_reason)
+                if require_complete:
+                    raise ValueError(f"incomplete AI response: {message.stop_reason}")
             return message.content[0].text
         else:
-            # OpenAI-compatible: OpenAI, Gemini, Perplexity
+            # OpenAI-compatible: OpenAI and Gemini
             model_id = getattr(model, 'model', None) or getattr(model, 'openai_model', None)
             completion = create_chat_completion(
                 model.client,
@@ -147,7 +157,14 @@ class AIHelper:
                 ),
             )
             finish_reason = completion.choices[0].finish_reason
-            log.info(f"generate_text: {model_name} finish_reason={finish_reason}")
-            if finish_reason == 'length':
-                log.warning("generate_text: response was truncated (max_tokens reached)")
+            usage = getattr(completion, 'usage', None)
+            log.info(
+                "generate_text: provider=%s model=%s finish_reason=%s tokens_in=%s tokens_out=%s",
+                model_name, model_id, finish_reason,
+                getattr(usage, 'prompt_tokens', None), getattr(usage, 'completion_tokens', None),
+            )
+            if finish_reason not in ('stop', None):
+                log.warning("generate_text: incomplete response (finish_reason=%s)", finish_reason)
+                if require_complete:
+                    raise ValueError(f"incomplete AI response: {finish_reason}")
             return completion.choices[0].message.content
