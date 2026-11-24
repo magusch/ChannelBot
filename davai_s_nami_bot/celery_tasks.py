@@ -54,8 +54,8 @@ CHANNEL_LINK = os.getenv('CHANNEL_LINK')
 
 
 @celery_app.task(soft_time_limit=540, time_limit=600)
-def geocode_places(limit=30):
-    """Geocode a bounded batch of places in the current city once a week."""
+def geocode_places(limit=200, force_retry=False):
+    """Geocode a bounded batch of places in the current city."""
     from .database.database_orm import get_db_session
     from .helper.geo import GeoClient, GeocodingError
     from .helper.geo.places import geocode_missing_places
@@ -76,7 +76,7 @@ def geocode_places(limit=30):
             log.warning('Place geocoding provider is not configured for %s', city)
             return {'error': 'provider_unavailable'}
         with get_db_session() as db:
-            result = geocode_missing_places(db, client, limit=limit)
+            result = geocode_missing_places(db, client, limit=limit, force_retry=force_retry)
         log.info('Place geocoding %s: %s', city, result)
         return result
     finally:

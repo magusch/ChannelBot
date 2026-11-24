@@ -153,7 +153,7 @@ def _city_beat_schedules():
         beat_schedules['geocode-places'] = {
             'task': 'davai_s_nami_bot.celery_tasks.geocode_places',
             'schedule': crontab(minute=30, hour=2, day_of_week='sun'),
-            'kwargs': {'limit': geo_cfg.get('limit', 30)},
+            'kwargs': {'limit': geo_cfg.get('limit', 200)},
         }
 
     beat_schedules['dedupe-channel-queue'] = {

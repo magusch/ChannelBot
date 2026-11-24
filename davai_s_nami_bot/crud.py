@@ -4018,7 +4018,10 @@ def auto_promote_high_score_events(
         for e in candidates
         if e.score >= uncategorized_min_score
         or has_known_category(e.category, e.title, e.full_text)
-    ][:limit]
+    ]
+
+    from .helper.geo.events import filter_candidate_events_geography
+    candidates = filter_candidate_events_geography(db, candidates)[:limit]
 
     promoted_ids = _promote_not_approved(db, candidates, status)
     db.commit()

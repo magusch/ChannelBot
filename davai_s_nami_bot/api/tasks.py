@@ -236,6 +236,18 @@ async def auto_moderate_mid_score(request: Request):
     return TaskResponse(message='Auto-moderate mid-score queued', task_id=task.id)
 
 
+@router.post("/geocode-places/", response_model=TaskResponse,
+             summary="Geocode places",
+             description="Batch geocode missing places in the current city via Celery worker.")
+async def geocode_places_task(request: Request, limit: int = 200, force_retry: bool = False):
+    await log_api_request(request, {'limit': limit, 'force_retry': force_retry})
+    task = celery_app.send_task(
+        'davai_s_nami_bot.celery_tasks.geocode_places',
+        kwargs={'limit': limit, 'force_retry': force_retry},
+    )
+    return TaskResponse(message='Geocode places task queued', task_id=task.id)
+
+
 @router.get("/adaptive-scoring/")
 async def get_adaptive_scoring():
     """View current adaptive scoring config from Redis."""

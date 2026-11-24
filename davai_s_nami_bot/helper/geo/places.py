@@ -17,6 +17,18 @@ def _house_tokens(value):
     }
 
 
+def _house_digits(value):
+    return {m.group() for m in re.finditer(r'\d+', value or '')}
+
+
+def _clean_address(val):
+    if not val:
+        return ''
+    cleaned = re.sub(r'[\u200b\u200c\u200d\ufeff]', '', val)
+    cleaned = re.sub(r'([а-яa-z])\.([а-яa-z0-9])', r'\1. \2', cleaned, flags=re.I)
+    return cleaned.strip()
+
+
 def _street_type(value):
     for pattern, kind in (
         (r'(?<!\w)(?:ул\.?|улица)(?!\w)', 'street'),
@@ -39,8 +51,10 @@ def _locality(value):
 
 
 def _reliable_match(address, candidates, expected_city, min_confidence=0.9):
-    """Accept only unambiguous house-level matches with matching house number."""
-    numbers = _house_tokens(address)
+    """Accept house-level matches where street and base house number match."""
+    cleaned_address = _clean_address(address)
+    tokens = _house_tokens(cleaned_address)
+    digits = _house_digits(cleaned_address)
     matches = []
     for item in candidates:
         if (item.result_type not in ('building', 'amenity') or item.match_type not in ('full_match', 'inner_part')
@@ -51,16 +65,22 @@ def _reliable_match(address, candidates, expected_city, min_confidence=0.9):
                 or (item.street_confidence is not None and item.street_confidence < min_confidence)
                 or (item.building_confidence is not None and item.building_confidence < min_confidence)
                 or not item.house_number or not item.street or not item.city
-                or _locality(item.city) != _locality(expected_city)
-                or not (_house_tokens(item.house_number) & numbers)):
+                or _locality(item.city) != _locality(expected_city)):
             continue
-        source_type, result_type = _street_type(address), _street_type(item.street)
+        cand_tokens = _house_tokens(item.house_number)
+        cand_digits = _house_digits(item.house_number)
+        if not ((cand_tokens & tokens) or (cand_digits & digits)):
+            continue
+        source_type, result_type = _street_type(cleaned_address), _street_type(item.street)
         if source_type and result_type and source_type != result_type:
             continue
-        known = parse_address(address)
+        known = parse_address(cleaned_address)
         found = parse_address(f'{item.street}, {item.house_number}')
-        if not any(_same_building(a, b) and (a.extra is None or a.extra == b.extra)
-                   for a in known for b in found):
+        if not any(
+            (a.street, a.house) == (b.street, b.house)
+            and (not (a.island and b.island) or a.island == b.island)
+            for a in known for b in found
+        ):
             continue
         matches.append(item)
     if not matches:
@@ -77,9 +97,9 @@ def _reliable_match(address, candidates, expected_city, min_confidence=0.9):
 
 
 def geocode_missing_places(db, client, *, limit=30, retry_days=28, min_confidence=0.9,
-                           pause_seconds=0.25, now=None):
+                           pause_seconds=0.25, now=None, force_retry=False):
     """Use the current city scope; never overwrite partial or existing coordinates."""
-    if not 1 <= limit <= 100 or retry_days < 1 or not 0.9 <= min_confidence <= 1:
+    if not 1 <= limit <= 500 or retry_days < 0 or not 0.9 <= min_confidence <= 1:
         raise ValueError('invalid place geocoding settings')
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=retry_days)
@@ -101,7 +121,7 @@ def geocode_missing_places(db, client, *, limit=30, retry_days=28, min_confidenc
         if attempted and attempted.tzinfo is None:
             attempted = attempted.replace(tzinfo=timezone.utc)
         metadata = row.geocoding_metadata or {}
-        if (attempted and attempted > cutoff and metadata.get('address') == row.place_address
+        if not force_retry and (attempted and attempted > cutoff and metadata.get('address') == row.place_address
                 and metadata.get('place_city') == row.place_city):
             continue
         selected.append(row)
@@ -133,6 +153,34 @@ def geocode_missing_places(db, client, *, limit=30, retry_days=28, min_confidenc
                             precision='building', review_required=False)
             values.update(latitude=match.latitude, longitude=match.longitude,
                           geocoding_status='matched')
+            try:
+                from sqlalchemy import text
+                # Preserve existing sub-district if manually assigned
+                existing_subdistrict = None
+                if row.district_id:
+                    existing_subdistrict = db.execute(
+                        text("SELECT id FROM place_district WHERE id = :did AND parent_id IS NOT NULL"),
+                        {'did': row.district_id}
+                    ).scalar()
+
+                if not existing_subdistrict:
+                    district_row = db.execute(
+                        text("""
+                            SELECT id FROM place_district 
+                            WHERE city_id = :city_id AND boundary IS NOT NULL 
+                            AND ST_Within(ST_SetSRID(ST_Point(:lon, :lat), 4326), boundary) 
+                            ORDER BY (parent_id IS NOT NULL) DESC, id ASC
+                            LIMIT 1
+                        """),
+                        {'city_id': row.city_id, 'lon': match.longitude, 'lat': match.latitude}
+                    ).fetchone()
+                    if district_row:
+                        values['district_id'] = district_row[0]
+                        metadata['district_id'] = district_row[0]
+                else:
+                    metadata['district_id'] = existing_subdistrict
+            except Exception:
+                pass
         else:
             values['geocoding_status'] = 'not_approved'
             metadata.update(precision='unconfirmed', review_required=True)
