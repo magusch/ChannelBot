@@ -1516,7 +1516,11 @@ def update_event(new_event_data, event_id):
     if new_event_data is None:
         return {"message": f"Skipping event {event_id}, no update data"}
 
+    has_price_int = 'price_int' in new_event_data
+    price_int = new_event_data.get('price_int')
     new_event_data = {k: v for k, v in new_event_data.items() if v is not None}
+    if has_price_int and (type(price_int) is not int or not 0 <= price_int < 2**31):
+        new_event_data['price_int'] = -1
 
     # AI relevance check — reject irrelevant events before posting
     ai_relevant = new_event_data.pop('ai_relevant', True)
@@ -1533,6 +1537,7 @@ def update_event(new_event_data, event_id):
                 event_id,
                 save=True,
                 prefer_category_str=bool(new_event_data.get('category')),
+                preserve_price_int=has_price_int,
             )
             score_data = crud.recalculate_event_score(event_id) or {}
             if 'score_breakdown' in score_data:

@@ -477,19 +477,19 @@ def fmt_compact_date(from_date, to_date=None):
 
 
 def fmt_price(event):
-    """Price for a digest line: ``бесплатно`` / ``500₽`` / the raw string / ``""``.
-
-    ``price_int`` uses ``-1`` for "could not parse the source price"
-    (``PostHelper.price_int``), so anything negative falls through to the
-    original text rather than being printed as a price of −1₽.
-    """
+    """Keep tariff conditions in digest lines and compact simple prices."""
+    price = " ".join((event.get("price") or "").split())
     price_int = event.get("price_int")
+    if price and price.lower() not in ("бесплатно", "free", "0"):
+        if not isinstance(price_int, int) or price_int <= 0 or not re.fullmatch(
+            r"\d[\d ]*\s*(?:₽|руб\.?)", price, flags=re.IGNORECASE
+        ):
+            return shorten(price, 120)
     if price_int == 0:
         return "бесплатно"
     if isinstance(price_int, int) and price_int > 0:
         return f"{price_int}₽"
-    price = (event.get("price") or "").strip()
-    return shorten(price, 20)
+    return shorten(price, 120)
 
 
 PLACE_MAX_CHARS = 32

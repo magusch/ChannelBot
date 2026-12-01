@@ -226,7 +226,7 @@ def _apply_event_filters(query, params):
             dict_requests['place'] = params.place
 
         if params.price_max:
-            query = query.filter(Events2Posts.price_int <= params.price_max)
+            query = query.filter(Events2Posts.price_int.between(0, params.price_max))
             dict_requests['price_max'] = params.price_max
 
     return query, dict_requests
@@ -832,7 +832,7 @@ def search_events_by_embedding(
     if free_only:
         query = query.filter(Events2Posts.price_int == 0)
     elif price_max is not None:
-        query = query.filter(Events2Posts.price_int <= price_max)
+        query = query.filter(Events2Posts.price_int.between(0, price_max))
 
     # Location filter: union of resolved Place ids (name/address/alias/metro from
     # resolve_location_place_ids) and a lexical match on the event's own text —
@@ -3718,7 +3718,8 @@ def move_approved_to_posts(db, status: str = 'ReadyToPost') -> List[int]:
 
 @db_session
 def remake_event_post(
-    db, event_id: int, save: bool = False, prefer_category_str: bool = False
+    db, event_id: int, save: bool = False, prefer_category_str: bool = False,
+    preserve_price_int: bool = False,
 ) -> dict:
     """Regenerate the post text for an event in Events2Posts.
 
@@ -3730,6 +3731,7 @@ def remake_event_post(
             known SubCategory mapping overrides it. Without this the id set at
             creation from the raw source category is sticky and AI's
             «Лекции» stays under «Культура».
+        preserve_price_int: Keep the amount supplied by event preparation.
 
     Returns:
         dict with the regenerated post and resolved place_id.
@@ -3765,7 +3767,9 @@ def remake_event_post(
             title=event_data.get('title', ''),
             full_text=event_data.get('full_text', ''),
         )
-    price_int = PostHelper.price_int(event.price) if event.price else None
+    price_int = event.price_int
+    if not preserve_price_int:
+        price_int = PostHelper.price_int(event.price) if event.price else None
 
     if save:
         event.post = new_post
