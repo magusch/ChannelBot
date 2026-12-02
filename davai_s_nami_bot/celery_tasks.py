@@ -1,4 +1,5 @@
-import datetime, json, os, traceback
+import datetime, json, os, re, traceback
+from hashlib import blake2s
 import pytz
 import requests
 from bs4 import BeautifulSoup
@@ -41,6 +42,7 @@ from .helper.embeddings import (
     build_embedding_input,
     current_embedding_model_label,
 )
+from .settings.settings_loader import settings
 
 from .content_generator.services import GeneratorPost, Posting
 from .content_generator import crud as cg_crud
@@ -1894,6 +1896,82 @@ def upload_event_images_to_s3(event_ids: list = []):
 # =============================================================================
 
 
+@celery_app.task(soft_time_limit=300, time_limit=330)
+def collect_telegram_candidates() -> dict[str, int]:
+    """Collect Telegram announcements for manual moderation."""
+    cfg = settings.escraper_parameters.get('tg') or {}
+    stats = dict(fetched=0, analyzed=0, added=0, failed=0, input_tokens=0, output_tokens=0)
+    limit = min(20, max(0, int(cfg.get('max_ai_posts', 20))))
+    if not cfg.get('channels') or not cfg.get('enabled', True) or not limit:
+        return stats
+
+    lock = redis_client.lock(city_module.city_key('tg:collect'), timeout=360)
+    if not lock.acquire(blocking=False):
+        return stats
+    try:
+        now = get_msk_today()
+        tz = pytz.timezone(settings.timezone)
+        days = int(cfg.get('days', 3))
+        for post in events.run_scraper('tg', days):
+            if not post.full_text:
+                continue
+            plain = BeautifulSoup(post.full_text, 'html.parser').get_text(' ', strip=True)
+            if not plain or re.match(r'^\W*(?:розыгрыш\b|разыгрываем\b|конкурс на проходки)', plain, re.I):
+                continue
+            crud.create_not_approved_event({
+                'event_id': post.event_id, 'source': 'TG', 'status': 'new',
+                'title': post.title or plain[:100], 'full_text': post.full_text,
+                'url': post.url, 'ticket_url': '', 'image': post.image,
+                'explored_date': post.from_date or now,
+            })
+            stats['fetched'] += 1
+        posts = crud.get_new_telegram_posts(now - timedelta(days=days), limit)
+        if not posts:
+            return stats
+        extractor = RawTextEventExtractor()
+        for post in posts:
+            reference = post['explored_date']
+            if reference.tzinfo is None:
+                reference = reference.replace(tzinfo=timezone.utc)
+            result = extractor.analyze_text(
+                post['full_text'][:6000],
+                f"Telegram, {settings.city_name}, публикация от {reference.astimezone(tz).isoformat()}",
+            )
+            stats['analyzed'] += 1
+            if result.tokens:
+                stats['input_tokens'] += result.tokens.input_tokens
+                stats['output_tokens'] += result.tokens.output_tokens
+            if result.error:
+                stats['failed'] += 1
+                break
+            candidates = {}
+            for item in result.events if result.is_event else []:
+                start = extractor._parse_datetime(item.from_date)
+                if (start is None or tz.localize(start) <= now
+                        or not isinstance(item.title, str) or not item.title.strip()):
+                    continue
+                end = extractor._parse_datetime(item.to_date)
+                identity = f"{post['event_id'].lower()}:{item.title.casefold()}:{start.isoformat()}"
+                event_id = f"TG-{blake2s(identity.encode(), digest_size=12).hexdigest()}"
+                ticket_url = item.ticket_url if isinstance(item.ticket_url, str) else ''
+                price_int = item.price_int
+                if type(price_int) is not int or not 0 <= price_int < 2**31:
+                    price_int = -1
+                candidates[event_id] = dict(
+                    event_id=event_id, title=item.title, post=item.prepared_text or '',
+                    ticket_url=ticket_url if ticket_url.startswith(('https://', 'http://'))
+                    and ticket_url in post['full_text'] else '',
+                    from_date=tz.localize(start), to_date=tz.localize(max(start, end or start)),
+                    address=item.address or '', category=item.category or '',
+                    price=item.price or '', price_int=price_int,
+                )
+            stats['added'] += crud.complete_telegram_post(post['id'], list(candidates.values()))
+        log.info("Telegram collection for %s: %s", city_context.current_city(), stats)
+        return stats
+    finally:
+        lock.release()
+
+
 @celery_app.task
 def extract_events_from_text(text: str, source: str, image: str = None):
     """
@@ -2197,6 +2275,9 @@ def batch_process_not_approved_events_optimized(
         status_updates = []
         for idx, result in enumerate(results):
             event_data = batch[idx]
+            if result.error:
+                stats["failed"] += 1
+                continue
             stats["processed"] += 1
 
             if result.is_event and result.events:

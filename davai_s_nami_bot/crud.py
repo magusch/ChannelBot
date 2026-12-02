@@ -3387,6 +3387,41 @@ AI_SOURCES = ["telegram"]
 
 
 @db_session
+def get_new_telegram_posts(db, since: datetime, limit: int) -> list[dict]:
+    """Read the city's unprocessed Telegram messages."""
+    rows = (
+        db.query(EventsNotApproved)
+        .filter_by(source="TG", status="new", from_date=None)
+        .filter(EventsNotApproved.explored_date >= since)
+        .order_by(EventsNotApproved.explored_date, EventsNotApproved.id)
+        .limit(limit)
+        .all()
+    )
+    return orm_to_dict(rows)
+
+
+@db_session
+def complete_telegram_post(db, post_id: int, candidates: list[dict]) -> int:
+    """Commit all candidates and the source message's status together."""
+    post = (
+        db.query(EventsNotApproved)
+        .filter_by(id=post_id, source="TG", status="new")
+        .with_for_update()
+        .first()
+    )
+    if post is None:
+        return 0
+    for candidate in candidates:
+        event = EventsNotApproved(
+            **candidate, url=post.url, image=post.image, full_text=post.full_text,
+            explored_date=post.explored_date, source="telegram", status="pending",
+        )
+        db.add(event)
+    post.status = "extracted" if candidates else "not_event"
+    return len(candidates)
+
+
+@db_session
 def get_not_approved_events_for_processing(
     db, limit: int = 50, source: str = None, sources: List[str] = None
 ) -> List[dict]:
@@ -3409,7 +3444,8 @@ def get_not_approved_events_for_processing(
         List of events with fields: id, text, image, source.
     """
     query = db.query(EventsNotApproved).filter(
-        EventsNotApproved.status == 'new', EventsNotApproved.full_text.isnot(None)
+        EventsNotApproved.status == 'new', EventsNotApproved.full_text.isnot(None),
+        ~((EventsNotApproved.source == 'TG') & EventsNotApproved.from_date.is_(None)),
     )
 
     if source:

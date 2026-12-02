@@ -90,6 +90,13 @@ def _city_beat_schedules():
         },
     }
 
+    telegram = settings.escraper_parameters.get('tg') or {}
+    if telegram.get('collect_enabled') and telegram.get('channels'):
+        beat_schedules['collect-telegram-candidates'] = {
+            'task': 'davai_s_nami_bot.celery_tasks.collect_telegram_candidates',
+            'schedule': crontab(hour=11, minute=0),
+        }
+
     # Daily pipeline (MSK), order matters:
     # 04:40 full_update         — scraping (including approved-orgs to Events2Posts)
     # 05:00 auto_promote        — NotApproved.score≥70 → Events2Posts (is_ready=NULL)

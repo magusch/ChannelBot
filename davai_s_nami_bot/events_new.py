@@ -1155,18 +1155,22 @@ class ScrapeEvents:
     def get_tg_posts(
         self, days: int = None, events_filter: Optional[Callable] = None
     ) -> Iterator[ParserEvent]:
-        days = int(settings.escraper_parameters.get("tg", {}).get("days", days))
-        channels = settings.escraper_parameters.get("tg", {}).get("channels", [])
-        existed_event_ids = crud.get_event_id_by_prefix("TG")
-
-        request_params = {"channels": channels, "days": days}
+        cfg = settings.escraper_parameters.get("tg", {})
+        channels = [channel.strip().lstrip("@") for channel in cfg.get("channels", [])]
+        if not channels:
+            return
+        request_params = {
+            "channels": channels,
+            "days": int(cfg.get("days", days or 3)),
+            "max_posts_per_channel": int(cfg.get("max_posts_per_channel", 20)),
+        }
+        existing_ids = {event_id.casefold() for event_id in crud.get_event_id_by_prefix("TG")}
+        # Public previews can be oldest-first. Do not let a known post stop the scan.
+        posts = _iter_events(
+            self._tg_parser, request_params=request_params, tags=ALL_EVENT_TAGS,
+        )
         yield from _apply_filter(
-            _iter_events(
-                self._tg_parser,
-                request_params=request_params,
-                tags=ALL_EVENT_TAGS,
-                existed_event_ids=existed_event_ids,
-            ),
+            (post for post in posts if post.event_id.casefold() not in existing_ids),
             events_filter,
         )
 
