@@ -30,6 +30,8 @@ import logging
 
 from openai import BadRequestError
 
+from .prompts import record_prompt_call
+
 log = logging.getLogger(__name__)
 
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
@@ -76,7 +78,9 @@ def chat_kwargs(
     return kwargs
 
 
-def create_chat_completion(client, model, messages, **kwargs):
+def create_chat_completion(
+    client, model, messages, *, operation="text_generation", sources=None, **kwargs
+):
     """chat.completions.create that self-heals on rejected tuning params.
 
     On a 400 naming a parameter we sent (e.g. ``temperature`` on gpt-5-mini,
@@ -87,9 +91,13 @@ def create_chat_completion(client, model, messages, **kwargs):
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
     for _ in range(len(_OPTIONAL_PARAMS) + 2):
         try:
-            return client.chat.completions.create(
+            completion = client.chat.completions.create(
                 model=model, messages=messages, **kwargs
             )
+            record_prompt_call(
+                operation, model, messages, getattr(completion, "model", None), sources=sources,
+            )
+            return completion
         except BadRequestError as e:
             if "max_tokens" in kwargs and _rejects(e, "max_tokens"):
                 log.warning(f"model={model} rejected max_tokens, retrying as max_completion_tokens")

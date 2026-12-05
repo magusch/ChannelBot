@@ -6,7 +6,7 @@ import time
 from openai import OpenAI, OpenAIError
 
 from .answer_parser import parse_event_answer
-from .prompts import build_user_message, resolve_prompts
+from .prompts import build_user_message, record_prompt_call, resolve_prompts
 
 log = logging.getLogger(__name__)
 
@@ -17,7 +17,10 @@ class GeminiHelper:
             api_key=os.environ.get('GEMINI_API'),
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         )
-        self.system_message, self.user_message = resolve_prompts(dsn_param, 'gemini')
+        self.prompt_sources = {}
+        self.system_message, self.user_message = resolve_prompts(
+            dsn_param, 'gemini', sources=self.prompt_sources,
+        )
         self.model = dsn_param.task_parameter('gemini_model', task) or "gemini-2.5-flash"
         self.answer = None
 
@@ -37,6 +40,10 @@ class GeminiHelper:
                     temperature=0.8,
                     response_format={"type": "json_object"},
                     messages=messages,
+                )
+                record_prompt_call(
+                    "event_copywriting", self.model, messages, getattr(completion, "model", None),
+                    sources=self.prompt_sources,
                 )
                 choice = completion.choices[0]
                 if choice.finish_reason == 'length':

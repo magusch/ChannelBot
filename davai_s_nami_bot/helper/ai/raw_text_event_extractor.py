@@ -10,6 +10,7 @@ from openai import OpenAI
 
 from ..dsn_parameters import DSNParameters
 from .openai_models import chat_kwargs, create_chat_completion
+from .prompts import code_prompt_default, load_prompt_parameter
 
 log = logging.getLogger(__name__)
 
@@ -97,12 +98,15 @@ class RawTextEventExtractor:
         self.model = self.dsn_param.site_parameters('openai_model_extract', last=1) or "gpt-6-luna"
 
     def _complete(self, user_message: str, max_tokens: int) -> tuple[str, TokenUsage]:
+        sources = {}
         response = create_chat_completion(
             self.client, self.model,
             [
-                {"role": "system", "content": self._get_system_message()},
+                {"role": "system", "content": self._get_system_message(sources=sources)},
                 {"role": "user", "content": user_message},
             ],
+            operation="raw_text_event_extraction",
+            sources=sources,
             **chat_kwargs(self.model, max_tokens=max_tokens, reasoning_effort="none"),
         )
         choice = response.choices[0]
@@ -155,13 +159,14 @@ class RawTextEventExtractor:
                 original_text=text
             )
 
-    def _get_system_message(self) -> str:
+    def _get_system_message(self, *, sources=None) -> str:
         """System message for event extraction."""
-        custom_message = self.dsn_param.site_parameters('raw_text_extractor_system', last=1)
+        name = 'raw_text_extractor_system'
+        custom_message = load_prompt_parameter(self.dsn_param, name, sources)
         if custom_message:
             return custom_message
 
-        return """Ты эксперт по анализу текстов и извлечению информации о мероприятиях.
+        default = """Ты эксперт по анализу текстов и извлечению информации о мероприятиях.
 Твоя задача - определить, содержит ли текст информацию о мероприятии (концерт, лекция, выставка, фестиваль, вечеринка и т.д.) и извлечь структурированные данные.
 
 Важно:
@@ -171,6 +176,7 @@ class RawTextEventExtractor:
 - Даты указывай в формате ISO: YYYY-MM-DDTHH:MM
 - Цену переводи в числовой формат для price_int (только число без валюты)
 - Категорию выбирай строго из списка"""
+        return code_prompt_default(name, default, sources)
 
     def _get_user_message(self, text: str, source: str) -> str:
         """Builds the user message."""

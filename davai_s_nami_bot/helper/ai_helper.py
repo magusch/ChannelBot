@@ -6,6 +6,7 @@ from .ai.open_ai_helper import OpenAIHelper
 from .ai.claude_helper import ClaudeHelper
 from .ai.gemini_helper import GeminiHelper
 from .ai.openai_models import chat_kwargs, create_chat_completion
+from .ai.prompts import record_prompt_call
 
 from .dsn_parameters import DSNParameters
 from ..scoring import merge_editorial_result
@@ -126,11 +127,17 @@ class AIHelper:
                 max_tokens=max_tokens, require_complete=require_complete,
             )
         if isinstance(model, ClaudeHelper):
+            messages = [{"role": "user", "content": user_prompt}]
             message = model.client.messages.create(
                 model=model.claude_model,
                 max_tokens=max_tokens,
                 system=system_prompt,
-                messages=[{"role": "user", "content": user_prompt}],
+                messages=messages,
+            )
+            record_prompt_call(
+                "text_generation", model.claude_model,
+                [{"role": "system", "content": system_prompt}, *messages],
+                getattr(message, "model", None),
             )
             log.info(f"generate_text: Claude stop_reason={message.stop_reason}, "
                      f"usage=in:{message.usage.input_tokens}/out:{message.usage.output_tokens}")

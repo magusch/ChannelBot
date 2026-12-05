@@ -524,6 +524,82 @@ class TestParameterRevision:
         assert params.site_parameters('ai_model', last=1) == 'gemini'
         assert params._is_outdated('dsn_site', None) is False
 
+    def test_prompt_source_follows_the_cached_value(self, monkeypatch):
+        from davai_s_nami_bot import dsn_site_session
+        from davai_s_nami_bot.city_context import use_city
+        from davai_s_nami_bot.content_generator import theme_prompts
+        from davai_s_nami_bot.helper import dsn_parameters as dp
+
+        name = theme_prompts.EDITORIAL_PARAM
+        row = {"id": 146, "city_id": "kzn", "site": "dsn_site", "parameter_name": name}
+        response = Mock()
+        monkeypatch.setattr(dsn_site_session, "parameter_for_dsn_channel", Mock(return_value=response))
+        monkeypatch.setattr(dp, "redis_client", type(dp.redis_client)())
+        params = object.__new__(dp.DSNParameters)
+        params.update_interval = 3600
+
+        with use_city("kzn"):
+            dp.redis_client.set(dp._blob_key("dsn_site"), json.dumps({name: ["Старый"]}))
+            sources = {}
+            assert theme_prompts.resolve_prompts(params, sources=sources)[1] == "Старый"
+            assert sources[name]["source"] == "redis"
+            assert "id" not in sources[name]
+            assert sources[theme_prompts.SYSTEM_PARAM]["source"] == "code_default"
+
+            response.json.return_value = [{**row, "value": "Новый"}]
+            assert dp.fetch_and_store_parameters() == {"dsn_site": {name: ["Новый"]}}
+            updated = {}
+            assert theme_prompts.resolve_prompts(params, sources=updated)[1] == "Новый"
+            assert updated[name]["id"] == 146
+            assert updated[name]["city_id"] == "kzn"
+            assert updated[name]["sha256"] != sources[name]["sha256"]
+            assert params.read_param("dsn_site") == {name: ["Новый"]}
+
+            monkeypatch.setattr(dsn_site_session, "parameter_for_dsn_channel", Mock(side_effect=OSError))
+            dp.redis_client.delete(dp._blob_key("dsn_site"))
+            params.sites["dsn_site"]["last_updated"] = 0
+            value, source = params.site_parameter_with_source(name)
+            assert value == "Новый"
+            assert source["source"] == "stale_memory"
+            assert source["id"] == 146
+
+
+def test_digest_prompt_trace_is_saved_with_selection(monkeypatch, caplog):
+    from davai_s_nami_bot.content_generator import theme_post
+    from davai_s_nami_bot.helper.ai.openai_models import create_chat_completion
+    from davai_s_nami_bot.helper.ai.prompts import (
+        capture_prompt_calls, captured_prompt_calls, prompt_context, prompt_sha256,
+    )
+
+    messages = [{"role": "user", "content": "текст для модели"}]
+    client = Mock()
+    client.chat.completions.create.return_value = Mock(model="resolved-model")
+    create_post = Mock(return_value={"id": 91})
+    update_selection = Mock()
+    monkeypatch.setattr(theme_post.crud, "create_generated_post", create_post)
+    monkeypatch.setattr(theme_post.crud, "update_event_selection", update_selection)
+
+    with caplog.at_level("INFO"), capture_prompt_calls():
+        with prompt_context("digest_intro", {"theme_post_user_message": {"id": 146}}):
+            create_chat_completion(client, "model-alias", messages)
+        theme_post._finish_theme_post(
+            result_base={"content": "Пост", "shown_ids": [4]},
+            filter_set={"name": "Афиша"}, params={}, buttons=[], media=[],
+            selection_id=17, dry_run=False,
+        )
+        settings = json.loads(update_selection.call_args.args[1]["generation_settings"])
+        assert settings["ai_calls"] == captured_prompt_calls()
+
+    trace, = settings["ai_calls"]
+    assert trace["operation"] == "digest_intro"
+    assert trace["prompt_sha256"] == prompt_sha256(messages)
+    assert trace["requested_model"] == "model-alias"
+    assert trace["model"] == "resolved-model"
+    assert trace["parameters"]["theme_post_user_message"]["id"] == 146
+    assert messages[0]["content"] not in caplog.text
+    assert not captured_prompt_calls()
+    client.chat.completions.create.assert_called_once_with(model="model-alias", messages=messages)
+
 
 class TestProviderSelection:
     def test_unknown_provider_logs_and_falls_back(self, caplog):

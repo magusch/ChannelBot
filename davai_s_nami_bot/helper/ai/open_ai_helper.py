@@ -18,7 +18,10 @@ class OpenAIHelper:
     def __init__(self, dsn_param, task=None):
         self.client = OpenAI()
         self.answer = None
-        self.system_message, self.user_message = resolve_prompts(dsn_param, 'openai')
+        self.prompt_sources = {}
+        self.system_message, self.user_message = resolve_prompts(
+            dsn_param, 'openai', sources=self.prompt_sources,
+        )
         self.openai_model = (
             dsn_param.task_parameter('openai_model', task) or DEFAULT_OPENAI_MODEL
         )
@@ -41,6 +44,8 @@ class OpenAIHelper:
                 {"role": "system", "content": self.system_message},
                 {"role": "user", "content": build_user_message(self.user_message, event)},
             ],
+            operation="event_copywriting",
+            sources=self.prompt_sources,
             response_format={"type": "json_object"},
             **chat_kwargs(
                 self.openai_model,

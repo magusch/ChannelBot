@@ -21,6 +21,7 @@ from .. import crud as dsn_crud
 from .. import utils
 from ..pydantic_models import EventRequestParameters
 from ..helper.ai_helper import AIHelper
+from ..helper.ai.prompts import capture_prompt_calls, captured_prompt_calls, prompt_context
 from ..helper.ai.query_analyzer import _resolve_relative_range
 from ..helper.dsn_parameters import DSNParameters
 from ..helper.embeddings import EmbeddingClient, current_embedding_model_label
@@ -821,10 +822,11 @@ def _review_theme_pool(filter_set, params, pool):
     )
     started = monotonic()
     try:
-        raw = AIHelper(cfg.get("ai_model_name"), task="digest").generate_text(
-            "Ты редактор афиши. Отвечай только JSON.", prompt,
-            max_tokens=5000, require_complete=True,
-        )
+        with prompt_context("digest_review"):
+            raw = AIHelper(cfg.get("ai_model_name"), task="digest").generate_text(
+                "Ты редактор афиши. Отвечай только JSON.", prompt,
+                max_tokens=5000, require_complete=True,
+            )
         text = (raw or "").strip()
         if text.startswith("```") and "\n" in text:
             text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
@@ -952,9 +954,9 @@ def _blocked_places(params):
     }
 
 
-def _prompts(params):
+def _prompts(params, sources):
     """``(system, editorial)`` for a digest: shared params + the theme's own rules."""
-    system, editorial = theme_prompts.resolve_prompts(DSNParameters())
+    system, editorial = theme_prompts.resolve_prompts(DSNParameters(), sources=sources)
     return system, theme_prompts.with_theme_rules(editorial, (params or {}).get("prompt_extra"))
 
 
@@ -984,17 +986,19 @@ def generate_comments(
     if not events:
         return "", {}
 
-    system, editorial = _prompts(params)
-    raw = _ask_ai(
-        editorial
-        + theme_prompts.comments_contract(
-            theme_title, _event_payload(events), comment_max,
-            intro_max=_intro_max(params),
-            also=_event_payload(also) if described else also,
-            described=described, **(context or {}),
-        ),
-        system,
-    )
+    sources = {}
+    system, editorial = _prompts(params, sources)
+    with prompt_context("digest_comments", sources):
+        raw = _ask_ai(
+            editorial
+            + theme_prompts.comments_contract(
+                theme_title, _event_payload(events), comment_max,
+                intro_max=_intro_max(params),
+                also=_event_payload(also) if described else also,
+                described=described, **(context or {}),
+            ),
+            system,
+        )
 
     data = _parse_ai_json(raw)
     intro = _compose_intro(
@@ -1021,15 +1025,17 @@ def generate_prose(
     if not events:
         return "", []
 
-    system, editorial = _prompts(params)
-    raw = _ask_ai(
-        editorial
-        + theme_prompts.prose_contract(
-            theme_title, _event_payload(events), prose_max, paragraph_max,
-            intro_max=_intro_max(params), also=_event_payload(also), **(context or {}),
-        ),
-        system,
-    )
+    sources = {}
+    system, editorial = _prompts(params, sources)
+    with prompt_context("digest_prose", sources):
+        raw = _ask_ai(
+            editorial
+            + theme_prompts.prose_contract(
+                theme_title, _event_payload(events), prose_max, paragraph_max,
+                intro_max=_intro_max(params), also=_event_payload(also), **(context or {}),
+            ),
+            system,
+        )
 
     data = _parse_ai_json(raw)
     intro = _compose_intro(
@@ -1048,15 +1054,17 @@ def generate_intro_only(theme_title, params, events, also=(), context=None):
     if not events:
         return "", {}
 
-    system, editorial = _prompts(params)
-    raw = _ask_ai(
-        editorial
-        + theme_prompts.intro_contract(
-            theme_title, _event_payload(events),
-            intro_max=_intro_max(params), also=also, **(context or {}),
-        ),
-        system,
-    )
+    sources = {}
+    system, editorial = _prompts(params, sources)
+    with prompt_context("digest_intro", sources):
+        raw = _ask_ai(
+            editorial
+            + theme_prompts.intro_contract(
+                theme_title, _event_payload(events),
+                intro_max=_intro_max(params), also=also, **(context or {}),
+            ),
+            system,
+        )
     intro = _clean_intro(_parse_ai_json(raw).get("intro"), _intro_max(params))
     return _compose_intro(intro, params, [*events, *also]), {}
 
@@ -1246,6 +1254,7 @@ def render_rich_post(
     return text, photos, kept + list(tail_events)
 
 
+@capture_prompt_calls()
 def build_theme_post(
     filter_set_id=None, dry_run=False, target_date=None, exclude_filter_ids=(),
     slot_hour=None,
@@ -1552,6 +1561,7 @@ def _finish_theme_post(
                     "shown_ids": result["shown_ids"],
                     "buttons": buttons,
                     "format": result.get("format", "plain"),
+                    "ai_calls": captured_prompt_calls(),
                 },
                 ensure_ascii=False,
                 default=str,

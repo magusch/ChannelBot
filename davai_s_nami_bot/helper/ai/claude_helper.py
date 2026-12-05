@@ -4,7 +4,7 @@ import logging
 from anthropic import Anthropic
 
 from .answer_parser import parse_event_answer
-from .prompts import build_user_message, resolve_prompts
+from .prompts import build_user_message, record_prompt_call, resolve_prompts
 
 log = logging.getLogger(__name__)
 
@@ -13,28 +13,30 @@ class ClaudeHelper:
     def __init__(self, dsn_param, task=None):
         self.client = Anthropic()
         self.answer = None
-        self.system_message, self.user_message = resolve_prompts(dsn_param, 'claude')
+        self.prompt_sources = {}
+        self.system_message, self.user_message = resolve_prompts(
+            dsn_param, 'claude', sources=self.prompt_sources,
+        )
         self.claude_model = dsn_param.task_parameter('claude_model', task) or "claude-sonnet-4-6"
 
     def ai_balance(self):
         self.client.billing.usage()
 
     def refactor_post(self, event):
+        messages = [{
+            "role": "user",
+            "content": [{"type": "text", "text": build_user_message(self.user_message, event)}],
+        }]
         message = self.client.messages.create(
             model=self.claude_model,
             max_tokens=2000,
             system=self.system_message,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": build_user_message(self.user_message, event),
-                        }
-                    ],
-                }
-            ],
+            messages=messages,
+        )
+        record_prompt_call(
+            "event_copywriting", self.claude_model,
+            [{"role": "system", "content": self.system_message}, *messages],
+            getattr(message, "model", None), sources=self.prompt_sources,
         )
         if message.stop_reason == 'max_tokens':
             log.warning(f"refactor_post: Claude answer truncated (model={self.claude_model})")

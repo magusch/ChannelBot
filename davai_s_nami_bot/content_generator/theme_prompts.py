@@ -18,11 +18,8 @@ event descriptions, the other writes the digest around them.
 """
 
 import json
-import logging
 
-from ..helper.ai.prompts import fill_city
-
-log = logging.getLogger(__name__)
+from ..helper.ai.prompts import code_prompt_default, fill_city, read_prompt_parameter
 
 SYSTEM_PARAM = 'theme_post_system_message'
 EDITORIAL_PARAM = 'theme_post_user_message'
@@ -88,20 +85,15 @@ def with_theme_rules(editorial, theme_extra):
     return f"{editorial}\n\nПравила этой подборки:\n{theme_extra}"
 
 
-def resolve_prompts(dsn_param):
+def resolve_prompts(dsn_param, *, sources=None):
     """``(system_message, editorial_message)`` for a themed digest."""
-    def param(name):
-        try:
-            value = dsn_param.site_parameters(name, last=1)
-        except Exception as e:  # noqa: BLE001 — a Redis hiccup must not break a post
-            log.warning(f"theme_prompts: failed to read param {name!r}: {e}")
-            return None
-        return value if value and str(value).strip() else None
-
-    system = param(SYSTEM_PARAM) or default_system_message()
-    editorial = param(EDITORIAL_PARAM) or default_editorial_message()
-
-    extra = param(EXTRA_RULES_PARAM)
+    system = read_prompt_parameter(dsn_param, SYSTEM_PARAM, sources) or code_prompt_default(
+        SYSTEM_PARAM, default_system_message(), sources,
+    )
+    editorial = read_prompt_parameter(dsn_param, EDITORIAL_PARAM, sources) or code_prompt_default(
+        EDITORIAL_PARAM, default_editorial_message(), sources,
+    )
+    extra = read_prompt_parameter(dsn_param, EXTRA_RULES_PARAM, sources)
     if extra:
         editorial = f"{editorial}\n\nДополнительные правила:\n{extra}"
 

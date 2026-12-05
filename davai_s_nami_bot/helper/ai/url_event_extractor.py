@@ -252,6 +252,7 @@ class UrlEventExtractor:
                 client,
                 model,
                 messages,
+                operation="url_event_extraction",
                 response_format={"type": "json_object"},
                 **chat_kwargs(model, temperature=0.1, max_tokens=2000),
             )

@@ -14,6 +14,7 @@ from . import themes_rich
 from davai_s_nami_bot import crud as dsn_crud
 
 from ..settings.settings_loader import settings
+from ..helper.ai.prompts import capture_prompt_calls, captured_prompt_calls, prompt_context
 from ..helper.ai_helper import AIHelper
 from .. import utils
 from davai_s_nami_bot.pydantic_models import EventRequestParameters
@@ -627,7 +628,11 @@ class GeneratorPost:
         ai_helper = AIHelper(model_name, task="digest")
 
         try:
-            ai_content = ai_helper.generate_text(system_prompt, user_prompt, temperature=0.7, max_tokens=4000)
+            with capture_prompt_calls(), prompt_context("generated_post"):
+                ai_content = ai_helper.generate_text(
+                    system_prompt, user_prompt, temperature=0.7, max_tokens=4000,
+                )
+                ai_calls = captured_prompt_calls()
         except Exception as e:
             log.error(f"AI generation failed: {e}")
             raise ValueError(f"AI generation failed: {e}")
@@ -671,6 +676,8 @@ class GeneratorPost:
             generated_post_data['media_files'] = json.dumps([collage_result['url']])
 
         new_post = crud.create_generated_post(generated_post_data)
+        if ai_calls:
+            log.info("Generated post %s AI calls %s", new_post["id"], json.dumps(ai_calls))
 
         result = {
             "id": new_post['id'],

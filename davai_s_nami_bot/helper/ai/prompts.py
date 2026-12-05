@@ -18,13 +18,95 @@ copying the whole prompt.
 """
 
 import datetime
+import hashlib
 import json
 import logging
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
+from ...city_context import current_city
 from ...scoring import CATEGORY_ID_TO_NAME
 
 log = logging.getLogger(__name__)
+_prompt_calls = ContextVar("prompt_calls", default=None)
+_prompt_context = ContextVar("prompt_context", default=(None, None))
+
+
+def prompt_sha256(value):
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def capture_prompt_calls():
+    """Collect call metadata for a single generated post."""
+    token = _prompt_calls.set([])
+    try:
+        yield
+    finally:
+        _prompt_calls.reset(token)
+
+
+def captured_prompt_calls():
+    return _prompt_calls.get() or []
+
+
+@contextmanager
+def prompt_context(operation, sources=None):
+    token = _prompt_context.set((operation, sources))
+    try:
+        yield
+    finally:
+        _prompt_context.reset(token)
+
+
+def record_prompt_call(operation, requested_model, messages, actual_model, *, sources=None):
+    """Log the prompt fingerprint and provider model without logging the messages."""
+    context_operation, context_sources = _prompt_context.get()
+    call = {
+        "operation": context_operation or operation,
+        "city": current_city(),
+        "requested_model": requested_model if isinstance(requested_model, str) else None,
+        "model": actual_model if isinstance(actual_model, str) else None,
+        "prompt_sha256": prompt_sha256(messages),
+    }
+    if sources or context_sources:
+        call["parameters"] = sources or context_sources
+    log.info("AI prompt %s", json.dumps(call, ensure_ascii=False))
+    calls = _prompt_calls.get()
+    if calls is not None:
+        calls.append(call)
+
+
+def load_prompt_parameter(dsn_param, name, sources):
+    if sources is not None and hasattr(type(dsn_param), "site_parameter_with_source"):
+        value, metadata = dsn_param.site_parameter_with_source(name)
+    else:
+        value = dsn_param.site_parameters(name, last=1)
+        metadata = {"source": "unknown"}
+    if value and sources is not None:
+        sources[name] = {**metadata, "sha256": prompt_sha256(value)}
+    return value
+
+
+def read_prompt_parameter(dsn_param, name, sources=None):
+    try:
+        value = load_prompt_parameter(dsn_param, name, sources)
+    except Exception as e:
+        log.warning("prompts: failed to read param %r: %s", name, e)
+        return None
+    if not value or not str(value).strip():
+        if sources is not None:
+            sources.pop(name, None)
+        return None
+    return value
+
+
+def code_prompt_default(name, value, sources):
+    if sources is not None:
+        sources[name] = {"source": "code_default", "sha256": prompt_sha256(value)}
+    return value
 
 # Internal fields: they only confuse the model.
 SKIP_FIELDS = {
@@ -107,29 +189,24 @@ def default_editorial_message():
 Не используй рекламные клише («уникальный», «невероятный», «незабываемый», «потрясающий») и повелительное наклонение («приходите», «не пропустите», «узнайте»)."""
 
 
-def resolve_prompts(dsn_param, provider):
+def resolve_prompts(dsn_param, provider, *, sources=None):
     """(system_message, editorial_message) for the given provider.
 
     Resolution order: shared param → provider param (legacy) → code default.
     ``ai_extra_rules`` is then appended to the editorial part.
     """
     def param(name):
-        try:
-            value = dsn_param.site_parameters(name, last=1)
-        except Exception as e:  # noqa: BLE001 — a Redis hiccup must not break prep
-            log.warning(f"prompts: failed to read param {name!r}: {e}")
-            return None
-        return value if value and str(value).strip() else None
+        return read_prompt_parameter(dsn_param, name, sources)
 
     system = (
         param(SYSTEM_PARAM)
         or param(f'{provider}_system_message')
-        or default_system_message()
+        or code_prompt_default(SYSTEM_PARAM, default_system_message(), sources)
     )
     editorial = (
         param(USER_PARAM)
         or param(f'{provider}_user_message')
-        or default_editorial_message()
+        or code_prompt_default(USER_PARAM, default_editorial_message(), sources)
     )
 
     extra = param(EXTRA_RULES_PARAM)

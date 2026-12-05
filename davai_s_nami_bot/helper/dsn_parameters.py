@@ -7,6 +7,7 @@ from davai_s_nami_bot.city_context import current_city
 log = logging.getLogger(__name__)
 
 _PARAMETERS_TTL = 90000
+_SOURCE_KEY = "__parameter_sources__"
 
 
 def fetch_and_store_parameters(parameters=None):
@@ -43,6 +44,7 @@ def fetch_and_store_parameters(parameters=None):
         raise
 
     dsn_parameters = {}
+    sources = {}
     for param in parsed:
         value = param["value"]
 
@@ -52,6 +54,8 @@ def fetch_and_store_parameters(parameters=None):
 
         site = param["site"]
         name = param["parameter_name"]
+        if site == "dsn_site":
+            sources[name] = {"id": param.get("id"), "city_id": param.get("city_id")}
         if site not in dsn_parameters:
             dsn_parameters[site] = {name: [value]}
         elif name not in dsn_parameters[site]:
@@ -61,7 +65,10 @@ def fetch_and_store_parameters(parameters=None):
 
     revision = str(time.time())
     for site, params in dsn_parameters.items():
-        redis_client.setex(_blob_key(site), _PARAMETERS_TTL, json.dumps(params))
+        blob = params
+        if site == "dsn_site":
+            blob = {**params, _SOURCE_KEY: {"revision": revision, "rows": sources}}
+        redis_client.setex(_blob_key(site), _PARAMETERS_TTL, json.dumps(blob))
         redis_client.setex(_revision_key(site), _PARAMETERS_TTL, revision)
 
     return dsn_parameters
@@ -210,11 +217,28 @@ class DSNParameters:
                 return value
         return self.site_parameters(key, last=1)
 
+    def site_parameter_with_source(self, key):
+        """Return the last value and its provenance from the same cache snapshot."""
+        site = self._read_site('dsn_site')
+        values = site["params"].get(key)
+        if not values:
+            return None, {}
+        metadata = site.get("sources", {})
+        return values[-1], {
+            "source": site.get("source", "unknown"),
+            "redis_revision": metadata.get("revision") or site.get("rev"),
+            **metadata.get("rows", {}).get(key, {}),
+        }
+
     def read_param(self, site):
+        return self._read_site(site)["params"]
+
+    def _read_site(self, site):
         revision = _current_revision(site)
         if site not in self.sites.keys() or self._is_stale(site) or self._is_outdated(
             site, revision
         ):
+            source = "redis"
             cached_params = redis_client.get(_blob_key(site))
             if cached_params is None:
                 known_sites = None
@@ -242,6 +266,7 @@ class DSNParameters:
                     if cached_params is None and known_sites is None:
                         cached_params = _legacy_blob(site)
                         if cached_params is not None:
+                            source = "legacy_redis"
                             log.warning(
                                 f"DSNParameters: serving pre-multicity "
                                 f"'parameters:{site}' until Django answers."
@@ -265,8 +290,13 @@ class DSNParameters:
                             f"this process's stale in-memory copy until the next "
                             f"refresh window ({self.update_interval}s)."
                         )
-                        self.sites[site]["last_updated"] = now
-                        return self.sites[site]["params"]
+                        snapshot = {
+                            **self.sites[site],
+                            "last_updated": now,
+                            "source": "stale_memory",
+                        }
+                        self.sites[site] = snapshot
+                        return snapshot
                     elif known_sites is None:
                         log.warning(
                             f"DSNParameters: no parameters available for {site!r} "
@@ -287,18 +317,22 @@ class DSNParameters:
                         "is_default": True,
                     }
                     self.default_params(site)
-                    return self.sites[site]["params"]
+                    return self.sites[site]
 
+            params = json.loads(cached_params)
+            metadata = params.pop(_SOURCE_KEY, {})
             self.sites[site] = {
-                "params": json.loads(cached_params),
+                "params": params,
+                "sources": metadata,
+                "source": source,
                 "last_updated": time.time(),
                 "is_default": False,
-                # Re-read: a synchronous refresh above may have bumped it.
-                "rev": _current_revision(site),
+                # Older cache blobs keep the revision only in the companion key.
+                "rev": metadata.get("revision") or _current_revision(site),
             }
 
         self.default_params(site)
-        return self.sites[site]["params"]
+        return self.sites[site]
 
     def _is_absent_in_django(self, site):
         """True when a previous refresh showed Django has no such site.
