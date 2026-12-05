@@ -44,7 +44,7 @@ def create_celery_app():
         enable_utc=True,
         beat_schedule=beat_schedules,
         beat_schedule_filename='/tmp/celerybeat-schedule',
-        include=['davai_s_nami_bot.celery_tasks'],
+        include=['davai_s_nami_bot.celery_tasks', 'davai_s_nami_bot.editorial.tasks'],
         task_soft_time_limit=600,
         task_time_limit=1200,
         task_track_started=True,
@@ -89,6 +89,13 @@ def _city_beat_schedules():
             'schedule': crontab(hour=3, minute=0),  # Daily at 3 AM
         },
     }
+
+    if city_context.current_city() == 'kzn' and settings.features.get('editorial_dev_channel_id'):
+        for action, hour in [('collect', 8), ('publish', 10)]:
+            beat_schedules[f'editorial-{action}'] = {
+                'task': f'davai_s_nami_bot.editorial.tasks.{action}',
+                'schedule': crontab(hour=hour, minute=10),
+            }
 
     telegram = settings.escraper_parameters.get('tg') or {}
     if telegram.get('collect_enabled') and telegram.get('channels'):

@@ -269,7 +269,7 @@ class EventsNotApproved(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     event_id = Column(String)
-    approved = Column(Boolean, nullable=True)  # deprecated, use status
+    approved = Column(Boolean, nullable=False, default=False)  # deprecated, use status
     status = Column(String, nullable=True, default='new')
     city_id = city_column()
     title = Column(String, nullable=False)

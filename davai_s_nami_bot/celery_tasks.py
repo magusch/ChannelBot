@@ -1912,11 +1912,19 @@ def collect_telegram_candidates() -> dict[str, int]:
         now = get_msk_today()
         tz = pytz.timezone(settings.timezone)
         days = int(cfg.get('days', 3))
-        for post in events.run_scraper('tg', days):
+        scraped_posts = events.run_scraper('tg', days)
+        known_ids = {
+            row['event_id']
+            for row in crud.find_events_by_event_ids([post.event_id for post in scraped_posts])
+        }
+        for post in scraped_posts:
             if not post.full_text:
                 continue
             plain = BeautifulSoup(post.full_text, 'html.parser').get_text(' ', strip=True)
             if not plain or re.match(r'^\W*(?:розыгрыш\b|разыгрываем\b|конкурс на проходки)', plain, re.I):
+                continue
+            stats['fetched'] += 1
+            if post.event_id in known_ids:
                 continue
             crud.create_not_approved_event({
                 'event_id': post.event_id, 'source': 'TG', 'status': 'new',
@@ -1924,7 +1932,7 @@ def collect_telegram_candidates() -> dict[str, int]:
                 'url': post.url, 'ticket_url': '', 'image': post.image,
                 'explored_date': post.from_date or now,
             })
-            stats['fetched'] += 1
+            known_ids.add(post.event_id)
         posts = crud.get_new_telegram_posts(now - timedelta(days=days), limit)
         if not posts:
             return stats
