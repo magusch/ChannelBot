@@ -19,6 +19,7 @@ import os
 from openai import OpenAI, OpenAIError
 
 from ...scoring import CATEGORY_ID_TO_NAME
+from .prompts import code_prompt_default, load_prompt_parameter, record_prompt_call
 
 log = logging.getLogger(__name__)
 
@@ -211,10 +212,11 @@ class QueryAnalyzer:
 
         # System prompt stays a Redis param (Django-editable); falls back to the
         # hardcoded default when nothing is seeded.
-        self.system_message = (
-            dsn_param.site_parameters("query_analyzer_system_message", last=1)
-            or _system_fallback()
-        )
+        self.prompt_sources = {}
+        system_param = "query_analyzer_system_message"
+        self.system_message = load_prompt_parameter(
+            dsn_param, system_param, self.prompt_sources,
+        ) or code_prompt_default(system_param, _system_fallback(), self.prompt_sources)
         # Model: explicit arg → settings.json → chosen provider's default. The
         # settings model only applies to its own provider, so overriding the
         # provider (via arg/env) can't accidentally pin another provider's model.
@@ -255,6 +257,10 @@ class QueryAnalyzer:
                 temperature=0.2,
                 response_format={"type": "json_object"},
                 messages=messages,
+            )
+            record_prompt_call(
+                "query_analysis", self.model, messages, getattr(completion, "model", None),
+                sources=self.prompt_sources,
             )
             raw = completion.choices[0].message.content
         except OpenAIError as e:
@@ -298,14 +304,18 @@ class QueryAnalyzer:
             "(его покажут отдельно). Если ничего не нашлось — мягко предложи "
             "переформулировать запрос."
         )
+        messages = [
+            {"role": "system", "content": _reply_system()},
+            {"role": "user", "content": prompt},
+        ]
         try:
             completion = self.client.chat.completions.create(
                 model=self.model,
                 temperature=0.7,
-                messages=[
-                    {"role": "system", "content": _reply_system()},
-                    {"role": "user", "content": prompt},
-                ],
+                messages=messages,
+            )
+            record_prompt_call(
+                "query_reply", self.model, messages, getattr(completion, "model", None),
             )
             reply = (completion.choices[0].message.content or "").strip()
             return reply or None
