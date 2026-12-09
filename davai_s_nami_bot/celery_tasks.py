@@ -1926,11 +1926,15 @@ def collect_telegram_candidates() -> dict[str, int]:
             stats['fetched'] += 1
             if post.event_id in known_ids:
                 continue
+            published_at = post.from_date or now
             crud.create_not_approved_event({
                 'event_id': post.event_id, 'source': 'TG', 'status': 'new',
                 'title': post.title or plain[:100], 'full_text': post.full_text,
+                'post': '', 'price': '', 'address': '',
                 'url': post.url, 'ticket_url': '', 'image': post.image,
-                'explored_date': post.from_date or now,
+                'explored_date': published_at,
+                # Raw messages have no event date; to_date bounds inbox retention.
+                'to_date': published_at + timedelta(days=days),
             })
             known_ids.add(post.event_id)
         posts = crud.get_new_telegram_posts(now - timedelta(days=days), limit)

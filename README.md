@@ -197,6 +197,8 @@ Key parameters:
 - `escraper_parameters.*.days` — scrape depth in days (overrides default 7)
 - `escraper_parameters.*.use_proxy` — use the proxy
 - `escraper_parameters.*.timeout_sec` — wall-clock timeout per scraper run (default 300)
+- `content_generator.theme_review_enabled` — review the entire theme pool with the digest AI provider before saving it. By default enabled for `spb` and disabled for other cities; set explicitly to override. The provider and model use the same `ai_model_digest` / `<provider>_model_digest` database parameters as digest generation, falling back to `ai_model` / `<provider>_model` when unset. `content_generator.ai_model_name`, when set, overrides the provider.
+- A theme's `filter_params` may set `review_enabled` or add editorial guidance in `review_rules`. Explicit `no` events are excluded from the saved selection and post; `unsure` events remain. Feed themes are ranked for editorial variety, semantic themes prioritize `yes`. If review fails or the response is incomplete, generation returns `theme_review_failed` and does not save the selection or schedule the post.
 
 ## API
 

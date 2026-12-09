@@ -2099,6 +2099,7 @@ def apply_taste_to_promote_candidates(
         db.query(EventsNotApproved)
         .filter(
             EventsNotApproved.status.in_(['new', 'extracted']),
+            EventsNotApproved.source != 'TG',
             EventsNotApproved.from_date > msk_now,
             EventsNotApproved.score >= pool_min_score,
             EventsNotApproved.embedding.isnot(None),
@@ -2616,8 +2617,9 @@ def _apply_scoring(
 class _LazyScoring:
     """Score event dicts that arrive without one; loads the scoring context once."""
 
-    def __init__(self, db):
+    def __init__(self, db, *, exclude_not_approved_id=None):
         self.db = db
+        self.exclude_not_approved_id = exclude_not_approved_id
         self.ctx = None
 
     def apply(self, event_dict: dict):
@@ -2626,8 +2628,10 @@ class _LazyScoring:
         if self.ctx is None:
             cfg = getattr(settings, "scoring", {})
             self.ctx = dict(
-                recent_titles=get_recent_event_titles(
-                    self.db, days=cfg.get("repetition_window_days", 14)
+                recent_titles=_titles_except(
+                    _recent_titles_keyed(self.db, days=cfg.get("repetition_window_days", 14)),
+                    EventsNotApproved.__tablename__,
+                    self.exclude_not_approved_id,
                 ),
                 place_counts=get_place_post_counts(self.db),
                 place_cat_queue=get_place_category_queue_counts(self.db),
@@ -3411,12 +3415,17 @@ def complete_telegram_post(db, post_id: int, candidates: list[dict]) -> int:
     )
     if post is None:
         return 0
-    for candidate in candidates:
-        event = EventsNotApproved(
-            **candidate, url=post.url, image=post.image, full_text=post.full_text,
-            explored_date=post.explored_date, source="telegram", status="pending",
-        )
-        db.add(event)
+    if candidates:
+        place_index = _load_place_index(db)
+        scoring = _LazyScoring(db, exclude_not_approved_id=post.id)
+        for candidate in candidates:
+            data = {
+                **candidate, "url": post.url, "image": post.image, "full_text": post.full_text,
+                "explored_date": post.explored_date, "source": "telegram", "status": "new",
+                "place_id": _match_place(place_index, candidate["address"], candidate["title"]),
+            }
+            scoring.apply(data)
+            db.add(EventsNotApproved(**data))
     post.status = "extracted" if candidates else "not_event"
     return len(candidates)
 
@@ -3446,6 +3455,8 @@ def get_not_approved_events_for_processing(
     query = db.query(EventsNotApproved).filter(
         EventsNotApproved.status == 'new', EventsNotApproved.full_text.isnot(None),
         ~((EventsNotApproved.source == 'TG') & EventsNotApproved.from_date.is_(None)),
+        ~((EventsNotApproved.source == 'telegram')
+          & func.coalesce(EventsNotApproved.event_id, '').like('TG-%')),
     )
 
     if source:
@@ -4044,6 +4055,7 @@ def auto_promote_high_score_events(
             EventsNotApproved.score >= min_score,
             EventsNotApproved.from_date > msk_now,
             EventsNotApproved.status.in_(['new', 'extracted']),
+            EventsNotApproved.source != 'TG',
             # Social networks require a higher score
             or_(
                 ~EventsNotApproved.source.in_(_social_sources),
@@ -4309,6 +4321,7 @@ def get_mid_score_events_sample(
             EventsNotApproved.score <= max_score,
             EventsNotApproved.from_date > msk_now,
             EventsNotApproved.status.in_(['new', 'extracted']),
+            EventsNotApproved.source != 'TG',
         )
         .order_by(sql_func.random())
         .limit(sample_size)
@@ -4333,6 +4346,7 @@ def auto_reject_low_score_events(db, max_score: int = 39) -> int:
             EventsNotApproved.score <= max_score,
             EventsNotApproved.from_date > msk_now,
             EventsNotApproved.status.in_(['new', 'extracted']),
+            EventsNotApproved.source != 'TG',
         )
         .update({'status': 'rejected'}, synchronize_session=False)
     )

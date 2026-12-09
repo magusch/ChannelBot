@@ -396,6 +396,92 @@ def test_create_event_drops_main_category_id_for_not_approved(db_session_fixture
     assert not hasattr(EventsNotApproved, 'main_category_id')
 
 
+def test_telegram_collection_saves_and_processes_each_post_once(db_session_fixture, monkeypatch):
+    from types import SimpleNamespace
+
+    from davai_s_nami_bot import celery_tasks, city_context
+
+    db = db_session_fixture
+    now = datetime.now(timezone.utc)
+    first_start = (now + timedelta(days=7)).replace(tzinfo=None).isoformat()
+    second_start = (now + timedelta(days=8)).replace(tzinfo=None).isoformat()
+    post = SimpleNamespace(
+        event_id='TG-channel-123', title='Праздничный концерт',
+        full_text='Концерт 12 декабря', url='https://t.me/channel/123',
+        from_date=now, image=None,
+    )
+    item = SimpleNamespace(
+        title=post.title, from_date=first_start, to_date=None,
+        ticket_url='', price_int=1000, price='1000 ₽', prepared_text='',
+        address='', category='Концерты',
+    )
+    second_item = SimpleNamespace(
+        **{**vars(item), 'title': 'Лекция о театре', 'from_date': second_start,
+           'category': 'Лекции'},
+    )
+    extractor = MagicMock()
+    extractor._parse_datetime.side_effect = lambda value: datetime.fromisoformat(value) if value else None
+    extractor.analyze_text.return_value = SimpleNamespace(
+        error=None, tokens=None, is_event=True, events=[item, second_item],
+    )
+    lock = MagicMock()
+    lock.acquire.return_value = True
+    monkeypatch.setattr(celery_tasks, 'redis_client', MagicMock(lock=MagicMock(return_value=lock)))
+    monkeypatch.setattr(celery_tasks, 'settings', SimpleNamespace(
+        escraper_parameters={'tg': {'channels': ['channel']}},
+        timezone='Europe/Moscow', city_name='Казань',
+    ))
+    monkeypatch.setattr(celery_tasks, 'get_msk_today', lambda: now)
+    monkeypatch.setattr(celery_tasks.events, 'run_scraper', lambda *args: [post])
+    monkeypatch.setattr(celery_tasks, 'RawTextEventExtractor', lambda: extractor)
+
+    with city_context.use_city('kzn'):
+        assert celery_tasks.collect_telegram_candidates.run()['added'] == 2
+        db.flush()
+        assert celery_tasks.collect_telegram_candidates.run()['added'] == 0
+        rows = db.query(EventsNotApproved).order_by(EventsNotApproved.id).all()
+        assert crud_module.get_not_approved_events_for_processing(db) == []
+
+    assert [(row.source, row.status, row.approved, row.city_id) for row in rows] == [
+        ('TG', 'extracted', False, 'kzn'),
+        ('telegram', 'new', False, 'kzn'),
+        ('telegram', 'new', False, 'kzn'),
+    ]
+    assert len({row.event_id for row in rows}) == 3
+    assert all(row.score is not None and row.score_breakdown for row in rows[1:])
+    assert crud_module.parse_breakdown(rows[1].score_breakdown)['repetition_penalty'] == 0
+    original = rows[0]
+    assert original.from_date is None
+    assert original.to_date == original.explored_date + timedelta(days=3)
+    assert (original.post, original.price, original.address) == ('', '', '')
+    extractor.analyze_text.assert_called_once()
+
+
+def test_telegram_auto_promotion_skips_source_messages_and_respects_score(db_session_fixture):
+    from davai_s_nami_bot.city_context import use_city
+
+    db = db_session_fixture
+    future = datetime.now(timezone.utc) + timedelta(days=2)
+    fields = dict(from_date=future, to_date=future, category='Концерты',
+                  url='https://t.me/channel/123', ticket_url='', city_id='kzn')
+    with use_city('kzn'):
+        db.add_all([
+            EventsNotApproved(**fields, event_id='TG-channel-123', title='Исходный пост',
+                              source='TG', status='extracted', score=95),
+            EventsNotApproved(**fields, event_id='TG-event-first', title='Первый концерт',
+                              source='telegram', status='new', score=80),
+            EventsNotApproved(**fields, event_id='TG-event-second', title='Второй концерт',
+                              source='telegram', status='new', score=79),
+        ])
+        db.commit()
+
+        promoted, = crud_module.auto_promote_high_score_events(db, min_score=55)
+        assert db.query(Events2Posts).filter_by(id=promoted).one().event_id == 'TG-event-first'
+        assert {row.event_id for row in db.query(EventsNotApproved).all()} == {
+            'TG-channel-123', 'TG-event-second',
+        }
+
+
 # --- get_place_reputation -----------------------------------------------------
 
 def _rep_e2p(idx, *, place_id, status):

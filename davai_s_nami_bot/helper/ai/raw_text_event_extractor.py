@@ -670,8 +670,12 @@ class RawTextEventExtractor:
         if not event:
             return {"success": False, "error": f"Event {event_id} not found"}
 
-        if event["source"] == "TG" and event["from_date"] is None:
+        if event["source"] == "TG" and (
+            event["from_date"] is None or event["status"] != "new"
+        ):
             return {"success": False, "error": "Use collect_telegram_candidates for source messages"}
+        if event["source"] == "telegram" and (event["event_id"] or "").startswith("TG-"):
+            return {"success": False, "error": "Telegram candidate has already been extracted"}
 
         if not event.get("full_text"):
             return {"success": False, "error": "Event has no full_text"}
