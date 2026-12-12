@@ -169,13 +169,16 @@ def get_city_param():
 # ---------------------------------------------------------------------------
 
 
-def _call_scraper(func: Callable, days: int, name: str) -> list:
+def _call_scraper(
+    func: Callable, days: int, name: str, *, transform: Optional[Callable] = None
+) -> list:
     """Run a scraper with a wall-clock timeout, collecting events incrementally.
 
     `func(days)` may return a list or a generator. The worker thread drains it
     into a shared list; on timeout or mid-iteration error the events collected
     so far are returned instead of being lost. With a list-returning chain
     (current escraper) this is equivalent to the old all-or-nothing behavior.
+    The optional transform runs in the worker within the same timeout.
 
     Timeout is read from settings.escraper_parameters.{name}.timeout_sec
     (default 300s). The abandoned thread keeps running after a timeout (a
@@ -188,7 +191,7 @@ def _call_scraper(func: Callable, days: int, name: str) -> list:
 
     def drain():
         for event in func(days) or []:
-            collected.append(event)
+            collected.append(transform(event) if transform else event)
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
@@ -587,6 +590,7 @@ VENUE_SCRAPERS = ("kazan_kremlin",)
 
 DEFAULT_CFG_SITES = (
     "sevcable", "newholland", "levashovsky", "alexandrinsky", "erarta", "erarta_news",
+    "manege", "rosphoto", "thirdplace",
 )
 
 
@@ -724,7 +728,9 @@ class ScrapeEvents:
     # Public entry points (timeout + enabled-check)
     # ------------------------------------------------------------------
 
-    def run_scraper(self, name: str, days: int, **kwargs) -> List[ParserEvent]:
+    def run_scraper(
+        self, name: str, days: int, *, transform: Optional[Callable] = None, **kwargs
+    ) -> List[ParserEvent]:
         """Run a single scraper by name; returns a list, never raises."""
         if name not in self.escraper_sites:
             raise ValueError(f"Unknown source: {name}")
@@ -733,8 +739,8 @@ class ScrapeEvents:
             return []
         func = self.escraper_sites[name]
         if kwargs:
-            return _call_scraper(lambda d: func(d, **kwargs), days, name)
-        return _call_scraper(func, days, name)
+            return _call_scraper(lambda d: func(d, **kwargs), days, name, transform=transform)
+        return _call_scraper(func, days, name, transform=transform)
 
     def get_events(self, source: str, days: int, **kwargs) -> List[ParserEvent]:
         return self.run_scraper(source, days, **kwargs)

@@ -8,7 +8,7 @@ from typing import List, Optional
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from bs4 import UnicodeDammit
+from bs4 import BeautifulSoup, UnicodeDammit
 from openai import OpenAI, OpenAIError
 
 from ... import events_new
@@ -132,6 +132,8 @@ def editorial_source_excerpt(url: str) -> str:
 
 def _parser_call(key: str, url: str):
     """Our escraper parser for ``key`` → ParserEvent or None."""
+    if key.startswith("cfg:"):
+        return _cfg_parser_call(key.removeprefix("cfg:"), url)
     if key == "tripster":
         parser = events_new.get_tripster_parser()
         kwargs = {"exp_url": url}
@@ -161,6 +163,92 @@ def _parser_call(key: str, url: str):
     return event if event.get("title") and event.get("from_date") else None
 
 
+def _cfg_parser_call(site: str, url: str):
+    config = events_new.CFG_SITES.get(site)
+    if not config:
+        return None
+    parser = events_new.ConfigScraper(use_proxy=events_new._use_proxy("cfg"))
+    listing_url = config["base_url"] + config.get("listing_url", "/")
+    try:
+        _, html = fetch_page(listing_url, timeout=4)
+        listing = BeautifulSoup(html, "lxml")
+        matches = []
+        for card in listing.select(config["card_selector"]):
+            link = card.select_one(config["card_link_selector"])
+            href = (link or card).get("href")
+            if not href or page_event.route_known_url(urljoin(listing_url, href)) != (
+                f"cfg:{site}", url
+            ):
+                continue
+            matches.append(card)
+        if len(matches) != 1:
+            return None
+        card_data = parser._parse_listing_card(matches[0], config)
+        if not config.get("detail_date_selector") and not parser._allowed_card_date(
+            card_data, config
+        ):
+            return None
+        # Keep the listing URL spelling used by scheduled CFG for the same ID.
+        raw = parser.get_event(
+            event_url=card_data["url"],
+            site=site,
+            card_data=card_data,
+            tags=events_new.ALL_EVENT_TAGS,
+        )
+        if raw and raw.title and raw.date_from and raw.is_registration_open:
+            return events_new.ParserEvent.from_parser(raw).to_dict()
+    except (FetchError, requests.RequestException, ValueError) as exc:
+        log.info("CFG URL lookup failed for %s: %s", site, type(exc).__name__)
+    return None
+
+
+def _matching_cfg_candidate(event, candidates):
+    def local(dt):
+        if dt.tzinfo:
+            return dt.astimezone(page_event.MSK)
+        return dt.replace(tzinfo=page_event.MSK)
+
+    start = local(event.from_date)
+    title = scoring.normalize_title_tokens(event.title)
+    matches = []
+    for candidate in candidates:
+        date = candidate.get("from_date")
+        other_title = scoring.normalize_title_tokens(candidate.get("title"))
+        if not isinstance(date, datetime.datetime) or local(date).date() != start.date():
+            continue
+        if title and (
+            title == other_title
+            or (
+                min(len(title), len(other_title)) >= 2
+                and (title <= other_title or other_title <= title)
+            )
+        ):
+            matches.append(candidate)
+    if len(matches) == 1:
+        return matches[0]
+    exact_time = [item for item in matches if local(item["from_date"]) == start]
+    return exact_time[0] if len(exact_time) == 1 else {}
+
+
+def _valid_price(value):
+    return type(value) is int and 0 <= value < 2**31
+
+
+def _merge_cfg_candidate(data, candidate, base_url, ticket_url=None):
+    for field in ("full_text", "address", "image", "category"):
+        value = candidate.get(field)
+        if value and not (data.get(field) or "").strip(" ,"):
+            data[field] = urljoin(base_url, value) if field == "image" else value
+    price = candidate.get("price_int")
+    if _valid_price(price) and not _valid_price(data.get("price_int")):
+        data["price_int"] = price
+        data["price"] = candidate.get("price") or ("Бесплатно" if price == 0 else f"{price}₽")
+    if ticket_url and data.get("ticket_url") in (None, "", data["url"], base_url):
+        absolute_url = urljoin(base_url, ticket_url)
+        if urlsplit(absolute_url).scheme in ("http", "https"):
+            data["ticket_url"] = absolute_url
+
+
 class UrlEventExtractor:
     """Find the event(s) behind an arbitrary URL as cheaply as possible."""
 
@@ -176,6 +264,11 @@ class UrlEventExtractor:
 
         known = page_event.route_known_url(url)
         if known:
+            if known[0].startswith("cfg:"):
+                site = events_new.CFG_SITES.get(known[0].removeprefix("cfg:"))
+                if site and not events_new._in_current_city(site["city"]):
+                    result.rejected.append({"title": None, "reason": "other_city"})
+                    return result
             event = _parser_call(*known)
             if event:
                 result.method, result.events = "parser", [event]
@@ -204,6 +297,107 @@ class UrlEventExtractor:
 
         self._extract_with_llm(result, html, final_url, image)
         return result
+
+    def enrich_cfg_event(self, event: events_new.ParserEvent) -> events_new.ParserEvent:
+        """Fill gaps from the venue page and its checkout for the same event."""
+        if not event.url or not event.from_date:
+            return event
+        data = event.to_dict()
+        known = page_event.route_known_url(event.url)
+        if known and not known[0].startswith("cfg:"):
+            parsed = _parser_call(*known)
+            candidate = _matching_cfg_candidate(event, [parsed]) if parsed else {}
+            if candidate:
+                _merge_cfg_candidate(
+                    data, candidate, event.url, candidate.get("ticket_url") or known[1]
+                )
+                if _valid_price(data.get("price_int")):
+                    return events_new.ParserEvent(**data)
+
+        try:
+            final_url, html = self.fetch(event.url)
+        except (FetchError, requests.RequestException, ValueError):
+            log.info("CFG event page unavailable for %s", event.event_id)
+            return events_new.ParserEvent(**data)
+
+        self._merge_cfg_jsonld(event, data, final_url, html)
+        tc_partner = getattr(events_new.vibe_parser, "partner", None)
+        links = page_event.ticket_links(html, tc_partner=tc_partner)
+        explicit_ticket = data.get("ticket_url")
+        if explicit_ticket in (event.url, final_url):
+            explicit_ticket = None
+        ticket_route = page_event.route_known_url(explicit_ticket) if explicit_ticket else None
+        if ticket_route:
+            links = [ticket_route]
+        if 0 < len(links) <= MAX_WIDGET_LINKS:
+            parsed = []
+            for key, url in links:
+                if (key, url) == known:
+                    continue
+                candidate = _parser_call(key, url)
+                if candidate:
+                    parsed.append(
+                        {**candidate, "ticket_url": candidate.get("ticket_url") or url}
+                    )
+            candidate = _matching_cfg_candidate(event, parsed)
+            if candidate:
+                _merge_cfg_candidate(data, candidate, final_url, candidate["ticket_url"])
+
+        soup = BeautifulSoup(html, "lxml")
+        root = soup.find("main") or soup.find("article") or soup
+        checkout = [
+            url for url in page_event.checkout_links(root, final_url)
+            if url not in (event.url, final_url) and not page_event.route_known_url(url)
+            and urlsplit(url).fragment == ""
+        ]
+        pages = [(final_url, html, None)]
+        checkout_url = explicit_ticket if not ticket_route else None
+        if len(checkout) == 1 and data.get("ticket_url") in (None, "", event.url):
+            checkout_url = checkout[0]
+        if checkout_url and (not _valid_price(data.get("price_int")) or not explicit_ticket):
+            try:
+                ticket_page, ticket_html = self.fetch(checkout_url)
+            except (FetchError, requests.RequestException, ValueError):
+                log.info("CFG checkout unavailable for %s", event.event_id)
+            else:
+                if ticket_page != final_url:
+                    pages.append((ticket_page, ticket_html, checkout_url))
+                    self._merge_cfg_jsonld(
+                        event, data, ticket_page, ticket_html, checkout_url
+                    )
+
+        for url, body, ticket in pages:
+            if _valid_price(data.get("price_int")):
+                break
+            digest = page_event.page_digest(
+                body, url, max_chars=int(self.cfg.get("max_chars", 6000))
+            )
+            if not page_event.has_price_text(digest):
+                continue
+            result = ExtractionResult(url)
+            self._extract_with_llm(
+                result, body, url, page_event.meta_image(body), digest=digest, timeout=12
+            )
+            candidate = _matching_cfg_candidate(event, result.events)
+            if candidate:
+                extracted_ticket = candidate.get("ticket_url")
+                if not ticket and extracted_ticket in checkout:
+                    ticket = extracted_ticket
+                _merge_cfg_candidate(data, candidate, url, ticket)
+        return events_new.ParserEvent(**data)
+
+    def _merge_cfg_jsonld(self, event, data, url, html, ticket_url=None):
+        result = ExtractionResult(url)
+        self._accept(
+            result, page_event.jsonld_events(html, include_offer_links=True),
+            url, page_event.meta_image(html), "jsonld",
+        )
+        candidate = _matching_cfg_candidate(event, result.events)
+        if candidate:
+            offer_url = candidate.get("ticket_url")
+            if offer_url == url:
+                offer_url = None
+            _merge_cfg_candidate(data, candidate, url, ticket_url or offer_url)
 
     def _accept(self, result, candidates, page_url, image, method):
         names = list(scoring.CATEGORY_ID_TO_NAME.values())
@@ -247,19 +441,20 @@ class UrlEventExtractor:
             self._llm = (OpenAI(**kwargs), self.cfg.get("model") or pcfg["model"])
         return self._llm
 
-    def _extract_with_llm(self, result, html, page_url, image):
-        digest = page_event.page_digest(
-            html, page_url, max_chars=int(self.cfg.get("max_chars", 6000))
-        )
-        if len(digest) < 80:
-            result.error = "empty_page"
-            return
-        client, model = self._client()
+    def _extract_with_llm(self, result, html, page_url, image, *, digest=None, **request_options):
+        if digest is None:
+            digest = page_event.page_digest(
+                html, page_url, max_chars=int(self.cfg.get("max_chars", 6000))
+            )
+            if len(digest) < 80:
+                result.error = "empty_page"
+                return
         messages = [
             {"role": "system", "content": system_prompt()},
             {"role": "user", "content": user_prompt(digest, page_url, self.now)},
         ]
         try:
+            client, model = self._client()
             completion = create_chat_completion(
                 client,
                 model,
@@ -267,6 +462,7 @@ class UrlEventExtractor:
                 operation="url_event_extraction",
                 response_format={"type": "json_object"},
                 **chat_kwargs(model, temperature=0.1, max_tokens=2000),
+                **request_options,
             )
         except OpenAIError as e:
             result.error = f"llm: {type(e).__name__}"

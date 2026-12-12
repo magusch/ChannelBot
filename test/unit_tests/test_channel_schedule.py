@@ -159,6 +159,17 @@ def test_change_limit_does_not_write_half_a_schedule(db_session_fixture, monkeyp
     result = crud.schedule_channel_events(db=db_session_fixture, cfg=cfg, dry_run=False)
     assert result['skipped'] == 'change_limit'
     assert [(e.id, e.status, e.post_date, e.queue) for e in rows] == before
+    preview = crud.schedule_channel_events(
+        db=db_session_fixture, cfg={**cfg, 'refresh_slots_on_change_limit': True}, dry_run=True,
+    )
+    result = crud.schedule_channel_events(
+        db=db_session_fixture, cfg={**cfg, 'refresh_slots_on_change_limit': True}, dry_run=False,
+    )
+    assert result['deferred_routing_count'] == 2
+    assert result['assignments'] == preview['assignments']
+    assert result['changes'] == []
+    assert all(e.status == 'ReadyToPost' for e in rows)
+    assert [e.id for e in rows if e.post_date] == [1]
     cfg['limit'] = 0
     result = crud.schedule_channel_events(db=db_session_fixture, cfg=cfg, dry_run=False)
     assert len(result['routed_ids']) == 2

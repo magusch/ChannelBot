@@ -13,6 +13,22 @@ from bs4 import BeautifulSoup
 
 MSK = ZoneInfo("Europe/Moscow")
 
+_EDITORIAL_SOURCE_HOSTS = {
+    "afisha.yandex.ru", "sevcableport.ru", "tatfil.ru", "tatmuseum.ru",
+    "kamalteatr.ru", "kazan-kremlin.ru",
+}
+
+
+def editorial_source_host(url: str) -> Optional[str]:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme == "https" and parts.hostname in _EDITORIAL_SOURCE_HOSTS:
+        return parts.hostname
+    return None
+
+
 # (parser key, pattern over a URL or raw HTML, canonical URL builder)
 _KNOWN_EVENT_URLS = [
     (
@@ -67,6 +83,26 @@ _KNOWN_EVENT_URLS = [
         re.compile(r"https?://experience\.tripster\.ru/experience/(\d+)"),
         lambda m: f"https://experience.tripster.ru/experience/{m.group(1)}/",
     ),
+    (
+        "cfg:manege",
+        re.compile(r"https?://(?:www\.)?manege\.spb\.ru(/events/[\w-]+)/?(?=[?#]|$)"),
+        lambda m: f"https://manege.spb.ru{m.group(1)}/",
+    ),
+    (
+        "cfg:rosphoto",
+        re.compile(r"https?://(?:www\.)?rosphoto\.org(/events/[\w-]+)/?(?=[?#]|$)"),
+        lambda m: f"https://rosphoto.org{m.group(1)}/",
+    ),
+    (
+        "cfg:kamal",
+        re.compile(r"https?://(?:www\.)?kamalteatr\.ru(/poster/\d+)/?(?=[?#]|$)"),
+        lambda m: f"https://kamalteatr.ru{m.group(1)}/",
+    ),
+    (
+        "cfg:thirdplace",
+        re.compile(r"https?://(?:www\.)?third\.place(/[\w-]+)/?(?:\?[^#\s]*)?(#[\w-]+)?$"),
+        lambda m: f"https://third.place{m.group(1)}{m.group(2) or ''}",
+    ),
 ]
 
 _TIMEPAD_WIDGET = re.compile(r"data-twf2s-event--id=[\"'](\d+)")
@@ -88,7 +124,10 @@ _DROP_TAGS = [
     "button",
 ]
 _TICKET_WORDS = re.compile(r"билет|ticket|купить|регистрац|записат", re.IGNORECASE)
-_PRICE_LINE = re.compile(r"\d[\d\s]*(?:₽|руб)|бесплатн|free", re.IGNORECASE)
+_PRICE_LINE = re.compile(
+    r"\d[\d\s]*(?:₽|руб|р\.)|бесплатн|свободный вход|вход свободный|\bfree\b",
+    re.IGNORECASE,
+)
 _SOCIAL_HOSTS = (
     "vk.com",
     "t.me",
@@ -116,6 +155,8 @@ def ticket_links(html: str, tc_partner: Optional[str] = None) -> List[Tuple[str,
     """Known-source event links and ticket widgets embedded in a page, in order."""
     found = []
     for key, pattern, canonical in _KNOWN_EVENT_URLS:
+        if key.startswith("cfg:"):
+            continue
         for m in pattern.finditer(html):
             found.append((m.start(), key, canonical(m)))
     for m in _TIMEPAD_WIDGET.finditer(html):
@@ -231,7 +272,7 @@ def _jsonld_price(offers) -> Tuple[Optional[str], Optional[int]]:
     return (f"от {low}₽" if len(set(prices)) > 1 else f"{low}₽"), low
 
 
-def jsonld_events(html: str) -> List[dict]:
+def jsonld_events(html: str, *, include_offer_links: bool = False) -> List[dict]:
     """schema.org Event objects from JSON-LD blocks, normalized to our fields."""
     soup = BeautifulSoup(html, "lxml")
     events = []
@@ -259,6 +300,14 @@ def jsonld_events(html: str) -> List[dict]:
                     "url": _text(node.get("url")),
                 }
             )
+            if include_offer_links:
+                offer_links = {
+                    _text(offer.get("url"))
+                    for offer in _as_list(node.get("offers"))
+                    if isinstance(offer, dict) and offer.get("url")
+                }
+                if len(offer_links) == 1:
+                    events[-1]["ticket_url"] = offer_links.pop()
     return [e for e in events if e["from_date"]]
 
 
@@ -271,6 +320,21 @@ def meta_image(html: str) -> Optional[str]:
     if not tag:
         return None
     return (tag.get("content") or "").strip() or None
+
+
+def checkout_links(root, base_url: str) -> List[str]:
+    links = []
+    for a in root.find_all("a", href=True):
+        href = urljoin(base_url, a["href"])
+        label = a.get_text(" ", strip=True)
+        if href.startswith("http") and _TICKET_WORDS.search(f"{label} {href}"):
+            if not any(h in href for h in _SOCIAL_HOSTS) and href not in links:
+                links.append(href)
+    return links
+
+
+def has_price_text(digest: str) -> bool:
+    return bool(_PRICE_LINE.search(digest))
 
 
 def page_digest(html: str, base_url: str, max_chars: int = 6000) -> str:
@@ -288,17 +352,12 @@ def page_digest(html: str, base_url: str, max_chars: int = 6000) -> str:
         if tag and tag.get("content"):
             head.append(f"{name}: {tag['content'].strip()}")
 
-    links = []
-    for a in soup.find_all("a", href=True):
-        href = urljoin(base_url, a["href"])
-        label = a.get_text(" ", strip=True)
-        if href.startswith("http") and _TICKET_WORDS.search(f"{label} {href}"):
-            if not any(h in href for h in _SOCIAL_HOSTS) and href not in links:
-                links.append(href)
+    links = checkout_links(soup, base_url)
 
-    for tag in soup(_DROP_TAGS):
-        tag.decompose()
     root = soup.find("main") or soup.find("article") or soup.body or soup
+    # Some event pages wrap the main content in an unclosed navigation header.
+    for tag in root(_DROP_TAGS):
+        tag.decompose()
     lines = [ln.strip() for ln in root.get_text("\n").splitlines()]
     lines = [ln for ln in lines if ln]
     body = "\n".join(lines)

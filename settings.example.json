@@ -125,7 +125,7 @@
         "enabled": false
       },
       "cfg": {
-        "sites": ["sevcable", "newholland", "levashovsky", "alexandrinsky", "erarta", "erarta_news"],
+        "sites": ["sevcable", "newholland", "levashovsky", "alexandrinsky", "erarta", "erarta_news", "manege", "rosphoto", "thirdplace"],
         "days": 10
       },
       "tncloud": {
@@ -234,9 +234,13 @@
       "task_event_post": false,
       "task_digest_post": true,
       "escraper_parameters": {
+        "cfg": {
+          "sites": ["tatfil", "tatmuseum", "kamal"],
+          "days": 10
+        },
         "tg": {
           "collect_enabled": true,
-          "channels": ["smena_kazan", "parkikazani", "Werk_kazan"],
+          "channels": ["smena_kazan", "parkikazani", "Werk_kazan", "scha_kazan", "solkzn", "alafuzov_loft", "coolbarkzn", "melokbar", "ugolkazan"],
           "days": 3,
           "max_ai_posts": 20,
           "timeout_sec": 35

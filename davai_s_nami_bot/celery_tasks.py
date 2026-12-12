@@ -34,7 +34,7 @@ from .helper.ai_helper import AIHelper
 from .helper.ai.gemini_event_moderator import GeminiEventModerator as EventModerator
 from .helper.ai.query_analyzer import QueryAnalyzer, format_date_range_ru
 from .helper.ai.raw_text_event_extractor import RawTextEventExtractor
-from .helper.ai.url_event_extractor import UrlEventExtractor, editorial_source_excerpt
+from .helper.ai.url_event_extractor import UrlEventExtractor, editorial_source_excerpt, fetch_page
 from .helper.dsn_parameters import DSNParameters, fetch_and_store_parameters
 from .helper.markdown_v2 import escape_v2, escape_v2_url
 from .helper.embeddings import (
@@ -656,7 +656,7 @@ def update_events():
     for name, days in events.not_approved_rotation(days=7):
         log.info(f"Getting new events from {name} for next {days} days")
         try:
-            other_events = events.run_scraper(name, days)
+            other_events = _scrape_for_ingestion(name, days)
             log.info(f"Collected {len(other_events)} events from {name}")
             _update_events(
                 other_events, table="events_eventsnotapprovednew", msk_today=msk_today
@@ -669,6 +669,24 @@ def update_events():
     events_count = len(crud.get_events_from_all_tables())
 
     log.info(f"Events count in database: {events_count}")
+
+
+def _scrape_for_ingestion(name, days):
+    if name != "cfg":
+        return events.run_scraper(name, days)
+
+    extractor = UrlEventExtractor(fetch=lambda url: fetch_page(url, timeout=4))
+
+    def enrich(event):
+        try:
+            return extractor.enrich_cfg_event(event)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            log.exception("CFG enrichment failed for %s", event.event_id)
+            return event
+
+    return events.run_scraper(name, days, transform=enrich)
 
 
 def _update_events(events, table, msk_today):
@@ -704,7 +722,7 @@ def update_event_from_sites(sites=None, days=7):
             log.info(f"Scraper '{site}' is disabled in settings, skipping.")
             continue
         log.info(f"Getting new events from {site} for next {days} days")
-        other_events = events._call_scraper(events.escraper_sites[site], days, site)
+        other_events = _scrape_for_ingestion(site, days)
         log.info(f"Collected {len(other_events)} events")
 
         _update_events(other_events, table="events_eventsnotapprovednew", msk_today=msk_today)
