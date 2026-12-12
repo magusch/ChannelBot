@@ -5,6 +5,7 @@ import pytest
 from davai_s_nami_bot.scoring import (
     calculate_score, apply_taste_to_breakdown, parse_breakdown,
     merge_editorial_result, routing_locked, can_return_to_channel, editorial_adjustment,
+    has_source_conflict,
 )
 from davai_s_nami_bot import crud
 from davai_s_nami_bot.database.models import Events2Posts, PostingTime
@@ -48,6 +49,17 @@ def test_zero_is_a_valid_rating():
     assert editorial_adjustment(result['score_breakdown']) == -5
 
 
+def test_fact_review_requires_source_and_keeps_prior_conflict_without_new_evidence():
+    answer = {'prepared_text': 'Текст', 'fact_check': {'status': 'conflict', 'reason': 'Другая площадка'}}
+    assert not has_source_conflict(merge_editorial_result(
+        {'source_page_excerpt': ''}, answer,
+    )['score_breakdown'])
+    checked = merge_editorial_result({'source_page_excerpt': 'Место: Ленинское'}, answer)
+    assert has_source_conflict(checked['score_breakdown'])
+    retry = merge_editorial_result({**checked, 'source_page_excerpt': ''}, answer)
+    assert has_source_conflict(retry['score_breakdown'])
+
+
 def test_return_requires_provenance_and_respects_manual_transfer():
     bd = {'editorial': {'score': 100}}
     assert not can_return_to_channel('Posted', 90, bd)
@@ -87,6 +99,47 @@ def test_individual_publication_blocks_later_return(db_session_fixture):
     db_session_fixture.add(row); db_session_fixture.commit()
     crud.set_post_url(db=db_session_fixture, event_id=row.event_id, post_url='https://t.me/test/2')
     assert row.score_breakdown['publications'][0]['kind'] == 'individual'
+
+
+def test_scheduled_digest_is_held_before_telegram_when_event_was_published(monkeypatch):
+    import logging
+    from unittest.mock import Mock
+    from davai_s_nami_bot.content_generator import services
+
+    monkeypatch.setattr(services, 'current_city', lambda: 'spb')
+    monkeypatch.setattr(services.crud, 'get_schedule_by_id', lambda _id: {
+        'scheduled_time': datetime.now(timezone.utc), 'generated_post_id': 2,
+        'platform': 'telegram', 'is_posted': False,
+    })
+    monkeypatch.setattr(services.crud, 'get_generated_post_by_id', lambda _id: {'content': 'Текст'})
+    monkeypatch.setattr(services.Posting, '_selection_settings', lambda *_: {
+        'is_theme': True, 'posted_ids': [42],
+    })
+    blocks = {42: 'уже был отдельный пост'}
+    review = Mock(return_value=blocks)
+    monkeypatch.setattr(services.crud, 'get_digest_review_blocks', review)
+    hold = Mock()
+    monkeypatch.setattr(services.crud, 'hold_schedule_for_review', hold)
+    result = services.Posting(logging.getLogger(__name__)).schedule_posting(1)
+    assert result == {'platform': 'telegram', 'editorial_hold': blocks}
+    review.assert_called_once_with([42], include_repeats=True)
+    hold.assert_called_once_with(1, blocks)
+
+
+def test_manual_source_recheck_in_kazan(monkeypatch):
+    from unittest.mock import Mock
+    from davai_s_nami_bot import celery_tasks
+    from davai_s_nami_bot.city_context import use_city
+
+    url = 'https://tatmuseum.ru/events/exhibition/'
+    source = Mock(return_value='Место проведения: Национальный музей.')
+    prepare = Mock(return_value={})
+    monkeypatch.setattr(celery_tasks, 'editorial_source_excerpt', source)
+    monkeypatch.setattr(celery_tasks, 'AIHelper', Mock(return_value=Mock(new_event_data=prepare)))
+    with use_city('kzn'):
+        celery_tasks.ai_update_event.run({'url': url}, verify_source=True)
+    source.assert_called_once_with(url)
+    prepare.assert_called_once_with({'url': url, 'source_page_excerpt': source.return_value})
 
 
 def test_capacity_routing_respects_manual_marker(db_session_fixture):

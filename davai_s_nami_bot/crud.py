@@ -34,12 +34,14 @@ from .database.models import (
 )
 from .events import Event
 from .helper.mid_score_filter import organizer_key
+from .helper.page_event import editorial_source_host
 from .helper.place_match import PlaceIndex
 from .helper.post_helper import NIGHT_END_HOUR
 from .pydantic_models import UserCreate, UserUpdate
 from .scoring import (
     CATEGORY_ID_TO_NAME,
     calculate_score,
+    has_source_conflict,
     routing_locked,
     parse_breakdown,
     resolve_category_id,
@@ -1049,6 +1051,7 @@ def get_unprepared_events(
     base_filters = [
         Events2Posts.is_ready.is_(None),
         Events2Posts.status.in_(tuple(statuses)),
+        func.coalesce(Events2Posts.score_breakdown['fact_check']['status'].as_string(), '') != 'conflict',
         func.coalesce(Events2Posts.to_date, Events2Posts.from_date)
         >= datetime.now(timezone.utc),
     ]
@@ -1140,6 +1143,43 @@ def get_unprepared_events_by_ids(db, event_ids, only_unprepared: bool = True):
     if only_unprepared:
         query = query.filter(Events2Posts.is_ready.is_(None))
     return _prep_event_dicts(query.all())
+
+
+@db_session
+def get_channel_editorial_backfill(db, limit: int):
+    """Take a small sample of prepared cards from the same daily AI budget."""
+    now = datetime.now(timezone.utc)
+    event = Events2Posts
+    risky_price = and_(event.source == 'YA', event.price_int >= 10000)
+    rows = (
+        db.query(event)
+        .filter(
+            event.status == 'ReadyToPost', event.is_ready.is_(True), event.to_date > now,
+            or_(event.post_date.between(now, now + timedelta(days=7)), risky_price),
+            event.score_breakdown['fact_check']['status'].as_string().is_(None),
+        )
+        .order_by(risky_price.desc(), event.post_date.asc().nulls_last(), event.id)
+        .limit(30)
+        .all()
+    )
+    selected = []
+    for row in rows:
+        if routing_locked(row.score_breakdown):
+            continue
+        breakdown = parse_breakdown(row.score_breakdown) or {}
+        has_source = editorial_source_host(row.url or '')
+        if 'fact_check' not in breakdown and (has_source or 'editorial' not in breakdown):
+            selected.append(row)
+    return _prep_event_dicts(selected[:limit])
+
+
+@db_session
+def get_source_conflict_ids(db, event_ids):
+    return {
+        row.id for row in db.query(Events2Posts.id, Events2Posts.score_breakdown)
+        .filter(Events2Posts.id.in_(event_ids))
+        if has_source_conflict(row.score_breakdown)
+    }
 
 
 @db_session
@@ -1240,7 +1280,7 @@ def get_ready_to_post_events(db):
 
 
 @db_session
-def get_event_to_post_now(db):
+def get_event_to_post_now(db, require_prepared=False):
     """
     Get events that are ready to post and scheduled within 5 minutes of current time
 
@@ -1267,7 +1307,9 @@ def get_event_to_post_now(db):
 
     # Convert SQLAlchemy objects to Event objects
     result = [Event.from_database(event) for event in events
-              if event.to_date and _as_utc(event.to_date) > now
+              if not has_source_conflict(event.score_breakdown)
+              and (not require_prepared or event.is_ready or routing_locked(event.score_breakdown))
+              and event.to_date and _as_utc(event.to_date) > now
               and event.from_date and (_as_utc(event.from_date) > now
                   or _as_utc(event.to_date) - _as_utc(event.from_date) >= timedelta(days=2))]
 
@@ -1305,8 +1347,9 @@ def update_approved_event(db, event_id: int, new_event_data: dict):
             incoming = parse_breakdown(new_event_data['score_breakdown']) or {}
             current = dict(parse_breakdown(event.score_breakdown) or {})
             # Preparation can update editorial data, never stale manual/publication metadata.
-            if isinstance(incoming.get('editorial'), dict):
-                current['editorial'] = incoming['editorial']
+            for key in ('editorial', 'fact_check'):
+                if isinstance(incoming.get(key), dict):
+                    current[key] = incoming[key]
             new_event_data = {**new_event_data, 'score_breakdown': current}
         for key, value in new_event_data.items():
             if hasattr(event, key) and 'date' not in key:
@@ -2133,7 +2176,7 @@ def apply_taste_to_promote_candidates(
             elif new_total < event.score:
                 score_downs += 1
         event.score = new_total
-        event.score_breakdown = json.dumps(breakdown, ensure_ascii=False)
+        event.score_breakdown = breakdown
         updated += 1
 
     if updated:
@@ -2611,7 +2654,7 @@ def _apply_scoring(
         place_reputation=place_reputation,
     )
     event_dict["score"] = breakdown.total
-    event_dict["score_breakdown"] = breakdown.to_json()
+    event_dict["score_breakdown"] = breakdown.to_dict()
 
 
 class _LazyScoring:
@@ -2703,7 +2746,7 @@ def recalculate_event_score(
     )
 
     event.score = breakdown.total
-    event.score_breakdown = breakdown.to_json()
+    event.score_breakdown = breakdown.to_dict()
     db.commit()
 
     return {"score": breakdown.total, "score_breakdown": breakdown.to_json()}
@@ -2787,7 +2830,7 @@ def recalculate_scores_bulk(
             )
 
             event.score = breakdown.total
-            event.score_breakdown = breakdown.to_json()
+            event.score_breakdown = breakdown.to_dict()
             updated += 1
         except Exception:
             skipped += 1
@@ -4487,6 +4530,8 @@ def _channel_schedule_plan(rows, slots, cfg, now):
     tz = ZoneInfo(getattr(settings, 'timezone', None) or 'Europe/Moscow')
     now = _as_utc(now)
     preserve = cfg.get('preserve_schedule', False)
+    slots_only = cfg.get('slots_only', False)
+    editorial = cfg.get('editorial_slots', False)
     today = now.astimezone(tz).date()
     horizon = max(1, min(90, int(cfg.get('horizon_days', 14))))
     end = datetime.combine(today + timedelta(days=horizon), datetime.min.time(), tzinfo=tz)
@@ -4509,7 +4554,8 @@ def _channel_schedule_plan(rows, slots, cfg, now):
     windows, deadlines = {}, {}
     for e in rows:
         start, stop = _as_utc(e.from_date), _as_utc(e.to_date)
-        if not start or not stop or stop <= now:
+        if (not start or not stop or stop <= now
+                or has_source_conflict(e.score_breakdown)):
             windows[e.id] = []
             continue
         multi_day = stop - start >= timedelta(days=2)
@@ -4522,7 +4568,7 @@ def _channel_schedule_plan(rows, slots, cfg, now):
     # A post already sent a few minutes ahead of its scheduled time owns its slot.
     occupied = {i for i, t in enumerate(times) for e in rows
                 if e.status == 'Posted' and _as_utc(e.post_date) == t
-                and not can_return_to_channel(e.status, e.score, e.score_breakdown)}
+                and (slots_only or not can_return_to_channel(e.status, e.score, e.score_breakdown))}
     owners, fixed, warnings = {}, set(), []
     held_slots = {i for e in ready if e.id in protected for i in windows[e.id]
                   if _as_utc(e.post_date) == times[i]} if preserve else set()
@@ -4549,7 +4595,8 @@ def _channel_schedule_plan(rows, slots, cfg, now):
             owners[index] = e.id
             fixed.add(e.id)
     pool = [e for e in rows if e.id not in protected and
-            (e.status == 'ReadyToPost' or (not preserve and can_return_to_channel(e.status, e.score, e.score_breakdown)))]
+            (e.status == 'ReadyToPost' or (not preserve and not slots_only
+             and can_return_to_channel(e.status, e.score, e.score_breakdown)))]
     chosen = list(fixed)
 
     def place(event_id, seen):
@@ -4571,7 +4618,8 @@ def _channel_schedule_plan(rows, slots, cfg, now):
                 return (-(e.queue if e.queue is not None else 10**12), -e.id)
             diversity = 8 if talks >= allowance and is_talk_event(e.title, e.category) else 0
             incumbent = int(cfg.get('switch_margin', 5)) if e.status == 'ReadyToPost' else 0
-            return ((e.score or 0) + incumbent - diversity, -e.id)
+            prepared = bool(e.is_ready) if editorial else False
+            return (prepared, (e.score or 0) + incumbent - diversity, -e.id)
         event = max(pool, key=rank)
         pool.remove(event)
         if place(event.id, set()):
@@ -4585,7 +4633,13 @@ def _channel_schedule_plan(rows, slots, cfg, now):
             continue
         eligible = [i for i in pending if index in windows[i]]
         if eligible:
-            event_id = min(eligible, key=lambda i: (deadlines[i], -(by_id[i].score or 0), i))
+            previous = [by_id[compact[i]].main_category_id for i in (index - 2, index - 1)
+                        if editorial and i in compact]
+            repeated = previous[0] if len(previous) == 2 and previous[0] == previous[1] else None
+            event_id = min(eligible, key=lambda i: (
+                repeated is not None and by_id[i].main_category_id == repeated,
+                deadlines[i], -(by_id[i].score or 0), i,
+            ))
             compact[index] = event_id
             pending.remove(event_id)
     owners = matched if pending else compact
@@ -4593,7 +4647,8 @@ def _channel_schedule_plan(rows, slots, cfg, now):
     changes = []
     runway = today + timedelta(days=max(0, int(cfg.get('min_runway_days', 1))))
     for e in ready:
-        if preserve or e.id in selected or e.id in protected:
+        if (preserve or slots_only or e.id in selected or e.id in protected
+                or has_source_conflict(e.score_breakdown)):
             continue
         stop = _as_utc(e.to_date)
         # Future opportunities outside the planning horizon remain queued, undated.
@@ -4606,16 +4661,35 @@ def _channel_schedule_plan(rows, slots, cfg, now):
                    for i in sorted(owners)]
     for e in ready:
         if e.id not in selected and e.id not in protected:
-            warnings.append({'id': e.id, 'reason': 'no_valid_slot_in_horizon'})
-    return {'changes': changes, 'assignments': assignments, 'warnings': warnings}
+            reason = 'source_conflict' if has_source_conflict(e.score_breakdown) else 'no_valid_slot_in_horizon'
+            warnings.append({'id': e.id, 'reason': reason})
+    result = {'changes': changes, 'assignments': assignments, 'warnings': warnings}
+    if cfg.get('show_alternatives'):
+        result['alternatives'] = [
+            {'post_date': times[i].isoformat(), 'event_id': owners[i], 'candidates': [
+                {'id': e.id, 'title': e.title, 'score': e.score}
+                for e in sorted(ready, key=lambda e: (-(e.score or 0), e.id))
+                if e.id not in protected and e.id != owners[i] and e.is_ready
+                and i in windows[e.id]
+            ][:3]}
+            for i in sorted(owners) if times[i].date() < today + timedelta(days=7)
+        ]
+    return result
 
 
 @db_session
 def schedule_channel_events(db, cfg=None, dry_run=True, reselect=True):
     """The single owner of channel dates and capacity-based status changes."""
     from .scoring import can_return_to_channel
-    cfg = dict(cfg if cfg is not None else settings.route_unschedulable or {})
+    if cfg is None:
+        cfg = dict(settings.route_unschedulable or {})
+        if current_city() == 'spb':
+            cfg.setdefault('editorial_slots', True)
+            cfg.setdefault('refresh_slots_on_change_limit', True)
+    else:
+        cfg = dict(cfg)
     cfg['preserve_schedule'] = not reselect
+    cfg.setdefault('show_alternatives', dry_run and cfg.get('editorial_slots', False))
     slots = get_posting_slots(db=db, kind='event')
     if slots is None or not slots:
         return {'changes': [], 'assignments': [], 'warnings': [], 'routed_ids': [],
@@ -4632,6 +4706,7 @@ def schedule_channel_events(db, cfg=None, dry_run=True, reselect=True):
         Events2Posts.id, Events2Posts.status, Events2Posts.score, Events2Posts.score_breakdown,
         Events2Posts.queue, Events2Posts.post_date, Events2Posts.from_date, Events2Posts.to_date,
         Events2Posts.title, Events2Posts.category, Events2Posts.embedding_model,
+        Events2Posts.is_ready, Events2Posts.main_category_id,
     ))
     if not dry_run:
         query = query.with_for_update()
@@ -4651,13 +4726,17 @@ def schedule_channel_events(db, cfg=None, dry_run=True, reselect=True):
             if dup:
                 continue
         pool.append(e)
-    result = _channel_schedule_plan(pool, slots, cfg, datetime.now(timezone.utc))
+    result = _channel_schedule_plan(pool, slots, cfg, now)
     result['dry_run'] = dry_run
     limit = max(0, int(cfg.get('limit', 30)))
     if limit and len(result['changes']) > limit:
-        result['skipped'] = 'change_limit'
-        result['routed_ids'], result['routed_count'] = [], 0
-        return result
+        if not cfg.get('refresh_slots_on_change_limit'):
+            result['skipped'] = 'change_limit'
+            result['routed_ids'], result['routed_count'] = [], 0
+            return result
+        deferred = len(result['changes'])
+        result = _channel_schedule_plan(pool, slots, {**cfg, 'slots_only': True}, now)
+        result.update(dry_run=dry_run, routing_skipped='change_limit', deferred_routing_count=deferred)
     result['routed_ids'] = [c['id'] for c in result['changes'] if c['status'] == 'OnlyApi']
     result['routed_count'] = len(result['routed_ids'])
     if not dry_run:
@@ -4699,7 +4778,7 @@ def rebalance_channel_queue(db, cfg=None, dry_run=True):
 @db_session
 def route_unschedulable_events(db, cfg=None, dry_run=False, **legacy):
     """Compatibility entry point for the former capacity-only router."""
-    config = {**(cfg if cfg is not None else settings.route_unschedulable or {}), **legacy}
+    config = {**(cfg if cfg is not None else settings.route_unschedulable or {}), **legacy} if legacy else cfg
     return schedule_channel_events(db=db, cfg=config, dry_run=dry_run)
 
 

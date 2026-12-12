@@ -110,8 +110,8 @@ class ScoreBreakdown:
 
     metadata: dict = field(default_factory=dict)
 
-    def to_json(self) -> str:
-        return json.dumps({
+    def to_dict(self) -> dict:
+        return {
             **self.metadata,
             "rating_adjustment": editorial_adjustment(self.metadata),
             "price": self.price_score,
@@ -125,7 +125,10 @@ class ScoreBreakdown:
             "place_queue_penalty": self.place_queue_penalty,
             "date_scarcity_boost": self.date_scarcity_boost,
             "total": self.total,
-        }, ensure_ascii=False)
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False)
 
     @classmethod
     def neutral(cls) -> "ScoreBreakdown":
@@ -707,6 +710,11 @@ def routing_locked(raw):
     return 'manual_transfer' in bd or 'manual_schedule' in bd or (isinstance(manual, dict) and 'target' in manual)
 
 
+def has_source_conflict(raw):
+    fact_check = (parse_breakdown(raw) or {}).get('fact_check')
+    return isinstance(fact_check, dict) and fact_check.get('status') == 'conflict'
+
+
 def merge_editorial_result(event, answer):
     """Keep trusted metadata; a model may supply only its own rating."""
     result = dict(answer)
@@ -715,8 +723,19 @@ def merge_editorial_result(event, answer):
     bd = dict(parse_breakdown(event.get('score_breakdown')) or {})
     old_adjustment = editorial_adjustment(bd)
     editorial = result.pop('editorial', None)
+    fact_check = result.pop('fact_check', None)
     result.pop('score_breakdown', None)
     result.pop('score', None)
+    if 'source_page_excerpt' in event and result.get('prepared_text'):
+        check = {'status': 'unknown', 'reason': ''}
+        if event['source_page_excerpt'] and isinstance(fact_check, dict):
+            reason = str(fact_check.get('reason') or '').strip()[:600]
+            if fact_check.get('status') == 'conflict' and reason:
+                check = {'status': 'conflict', 'reason': reason}
+            elif fact_check.get('status') == 'ok':
+                check = {'status': 'ok', 'reason': reason}
+        if check['status'] != 'unknown' or not has_source_conflict(bd):
+            bd['fact_check'] = check
     if isinstance(editorial, dict):
         value = rating_value(editorial.get('score'))
         if value is not None:

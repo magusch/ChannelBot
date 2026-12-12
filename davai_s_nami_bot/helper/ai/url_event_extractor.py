@@ -118,6 +118,18 @@ def fetch_page(url: str, timeout: float = 15) -> tuple:
     raise FetchError("too_many_redirects")
 
 
+def editorial_source_excerpt(url: str) -> str:
+    """Read one supported source page without invoking the URL extractor's AI."""
+    try:
+        if not page_event.editorial_source_host(url):
+            return ""
+        final_url, html = fetch_page(url, timeout=4)
+        return page_event.page_digest(html, final_url, max_chars=3500)[:3500]
+    except (FetchError, requests.RequestException, ValueError) as exc:
+        log.info("Editorial source unavailable: %s", type(exc).__name__)
+        return ""
+
+
 def _parser_call(key: str, url: str):
     """Our escraper parser for ``key`` → ParserEvent or None."""
     if key == "tripster":

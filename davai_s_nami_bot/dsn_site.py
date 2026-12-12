@@ -7,6 +7,7 @@ import pytz
 from .events import Event
 from .logger import catch_exceptions, get_logger
 from . import crud
+from .city_context import current_city
 
 
 DEFAULT_UPDATING_STRFTIME = "00:00"
@@ -22,7 +23,7 @@ def next_event_to_channel():
     - Field `status` has `ReadyToPost` value
     - Datetime now is similar to `post_date`
     """
-    events = crud.get_event_to_post_now()
+    events = crud.get_event_to_post_now(require_prepared=current_city() == "spb")
 
     if events is None or len(events) == 0:
         event = None

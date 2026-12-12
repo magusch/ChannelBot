@@ -550,7 +550,7 @@ def _rep_row(title):
 
 def _rescored_penalty(db, row):
     db.refresh(row)
-    return json.loads(row.score_breakdown)["repetition_penalty"]
+    return row.score_breakdown["repetition_penalty"]
 
 
 def test_recalculate_event_score_ignores_own_title(db_session_fixture, monkeypatch):

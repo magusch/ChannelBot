@@ -17,6 +17,7 @@ from ..settings.settings_loader import settings
 from ..helper.ai.prompts import capture_prompt_calls, captured_prompt_calls, prompt_context
 from ..helper.ai_helper import AIHelper
 from .. import utils
+from ..city_context import current_city
 from davai_s_nami_bot.pydantic_models import EventRequestParameters
 
 log = logging.getLogger(__name__)
@@ -734,7 +735,10 @@ class Posting:
             return
 
         # Double-check: skip if already posted
-        if schedule.get('is_posted'):
+        if schedule.get('is_posted') or (
+            schedule.get('status') == 'ForFuture'
+            and (schedule.get('error_message') or '').startswith('Модерация: ')
+        ):
             self.log.info(f"Schedule {schedule_id} already posted, skipping")
             return
 
@@ -775,6 +779,15 @@ class Posting:
 
             # Choose client by platform
             platform = (schedule.get('platform') or 'telegram').lower()
+            blob = self._selection_settings(generated_post) if platform in ('telegram', 'vk') else {}
+            if platform == 'telegram' and blob.get('is_theme'):
+                blocks = crud.get_digest_review_blocks(
+                    blob.get('posted_ids'), include_repeats=current_city() == 'spb',
+                )
+                if blocks:
+                    crud.hold_schedule_for_review(schedule_id, blocks)
+                    self.log.warning("Schedule %s held for editorial review: %s", schedule_id, blocks)
+                    return {'platform': platform, 'editorial_hold': blocks}
 
             # media_files holds S3 URLs; the clients send a local file.
             image_path = None
@@ -793,7 +806,6 @@ class Posting:
                     )
 
             if platform in ('telegram', 'vk'):
-                blob = self._selection_settings(generated_post)
                 post = {
                     'platform': platform,
                     'text': post_text,

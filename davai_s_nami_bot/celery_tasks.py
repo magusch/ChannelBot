@@ -34,7 +34,7 @@ from .helper.ai_helper import AIHelper
 from .helper.ai.gemini_event_moderator import GeminiEventModerator as EventModerator
 from .helper.ai.query_analyzer import QueryAnalyzer, format_date_range_ru
 from .helper.ai.raw_text_event_extractor import RawTextEventExtractor
-from .helper.ai.url_event_extractor import UrlEventExtractor
+from .helper.ai.url_event_extractor import UrlEventExtractor, editorial_source_excerpt
 from .helper.dsn_parameters import DSNParameters, fetch_and_store_parameters
 from .helper.markdown_v2 import escape_v2, escape_v2_url
 from .helper.embeddings import (
@@ -43,6 +43,7 @@ from .helper.embeddings import (
     current_embedding_model_label,
 )
 from .settings.settings_loader import settings
+from .scoring import has_source_conflict
 
 from .content_generator.services import GeneratorPost, Posting
 from .content_generator import crud as cg_crud
@@ -415,6 +416,9 @@ def post_generated_by_schedule(schedule_id: int):
     posting_class = Posting(log)
     postings = posting_class.schedule_posting(schedule_id)
     platform = postings.get('platform') if postings else None
+    if postings and postings.get('editorial_hold'):
+        redis_client.delete(city_module.city_key(f'cg_posting_event:{platform}'))
+        return {"status": "editorial_hold", "events": postings['editorial_hold']}
     if postings:
         client_post, destination_id = None, None
         if platform == 'telegram':
@@ -785,12 +789,14 @@ def download_event_page(urls=[]):
     retry_backoff_max=600,
     rate_limit='2/m',
 )
-def ai_update_event(self, event={}, is_new=0, task=None):
+def ai_update_event(self, event={}, is_new=0, task=None, verify_source=False):
     log.info("Start get post from url.")
 
     msk_today = get_msk_today()
     ai_helper = AIHelper(task=task)
 
+    if task == 'channel' or verify_source:
+        event = {**event, 'source_page_excerpt': editorial_source_excerpt(event.get('url') or '')}
     ai_event = ai_helper.new_event_data(event)
     if is_new == 1:
         ai_event['event_id'] = 'AI-' + str(datetime.today().timestamp())[0:10]
@@ -890,7 +896,10 @@ def prepare_events(parameters: dict):
 
     update_tasks = chord(
         (
-            chain(ai_update_event.s(event), update_event.s(event['id']))
+            chain(
+                ai_update_event.s(event, verify_source=has_source_conflict(event.get('score_breakdown'))),
+                update_event.s(event['id']),
+            )
             for event in events
         ),
         remake_events.s(),
@@ -907,7 +916,11 @@ def prepare_unprepared_events(limit: int = 15):
     Selection is tiered (see ``crud.get_unprepared_events``): the ``limit`` is
     split internally — queue head → random sample of nearest by date → top score.
     """
-    events = crud.get_unprepared_events(limit=limit)
+    backfill = (
+        crud.get_channel_editorial_backfill(limit=min(2, limit // 3))
+        if limit >= 3 else []
+    )
+    events = backfill + crud.get_unprepared_events(limit=limit - len(backfill))
 
     if not events:
         log.info("No unprepared events found.")
@@ -1460,7 +1473,7 @@ def route_unschedulable_events(dry_run=False):
     if crud.get_posting_slots('event') == []:
         return {'routed_count': 0, 'routed_ids': [], 'assignments': [],
                 'changes': [], 'warnings': [], 'skipped': 'no_event_slots'}
-    result = crud.route_unschedulable_events(dry_run=dry_run, slots_per_weekday=None)
+    result = crud.route_unschedulable_events(dry_run=dry_run)
     if isinstance(result, list):  # Compatibility with older worker adapters.
         result = {'routed_count': len(result), 'routed_ids': result}
     log.info(f"Channel schedule: {result}")
@@ -1521,6 +1534,11 @@ def update_event(new_event_data, event_id):
     has_price_int = 'price_int' in new_event_data
     price_int = new_event_data.get('price_int')
     new_event_data = {k: v for k, v in new_event_data.items() if v is not None}
+    if has_source_conflict(new_event_data.get('score_breakdown')):
+        metadata = {'score_breakdown': new_event_data['score_breakdown']}
+        if crud.update_approved_event(event_id, metadata):
+            log.info("Event %s held for source conflict", event_id)
+            return {"message": "source_conflict", "event_id": event_id}
     if has_price_int and (type(price_int) is not int or not 0 <= price_int < 2**31):
         new_event_data['price_int'] = -1
 

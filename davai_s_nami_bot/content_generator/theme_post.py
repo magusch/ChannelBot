@@ -23,8 +23,10 @@ from ..pydantic_models import EventRequestParameters
 from ..helper.ai_helper import AIHelper
 from ..helper.ai.prompts import capture_prompt_calls, captured_prompt_calls, prompt_context
 from ..helper.ai.query_analyzer import _resolve_relative_range
+from ..helper.ai.url_event_extractor import editorial_source_excerpt
 from ..helper.dsn_parameters import DSNParameters
 from ..helper.embeddings import EmbeddingClient, current_embedding_model_label
+from ..helper.page_event import editorial_source_host
 from ..settings.settings_loader import settings
 
 log = logging.getLogger(__name__)
@@ -815,10 +817,23 @@ def _review_theme_pool(filter_set, params, pool):
         }
         for i, e in enumerate(pool, 1)
     ]
+    source_budget = 2
+    for event, candidate in zip(pool, candidates):
+        candidate.update(
+            address=event.get("address") or themes.event_place_name(event),
+            dates=themes.fmt_compact_date(event.get("from_date"), event.get("to_date")),
+            price=event.get("price"),
+        )
+        url = event.get("url") or ""
+        host = editorial_source_host(url)
+        if source_budget and host and (host != "afisha.yandex.ru" or (event.get("price_int") or 0) >= 10000):
+            source_budget -= 1
+            candidate["source_page"] = editorial_source_excerpt(url)
     broad = str(params.get("selection") or "semantic").lower() == "feed"
     prompt = theme_prompts.review_contract(
         filter_set["name"], params.get("semantic_query") or "", candidates,
         broad=broad, extra_rules=params.get("review_rules") or "",
+        editorial_checks=True,
     )
     started = monotonic()
     try:
@@ -1287,6 +1302,8 @@ def build_theme_post(
     recent_ids = crud.get_recently_used_event_ids(
         last_selections=int(params["cooldown_selections"])
     )
+    individual_posts = crud.get_individual_publications() if city_context.current_city() == "spb" else []
+    recent_ids = set(recent_ids) | {post["id"] for post in individual_posts}
     select = (
         select_feed_events
         if str(params.get("selection") or "semantic").lower() == "feed"
@@ -1296,6 +1313,14 @@ def build_theme_post(
         params, recent_ids=recent_ids, today=target_date,
         blocked_places=_blocked_places(params),
     )
+    if pool:
+        blocked = dsn_crud.get_source_conflict_ids([e["id"] for e in pool])
+        if blocked or individual_posts:
+            pool = [
+                event for event in pool if event["id"] not in blocked
+                and not any(crud.matches_individual_post(event, post) for post in individual_posts)
+            ]
+            shown, pool = _pick_shown_fresh(pool, params)
 
     reviewed = _review_theme_pool(filter_set, params, pool)
     if reviewed is None:
@@ -1321,9 +1346,9 @@ def build_theme_post(
         "period": themes.period_label(params.get("range"), date_from, date_to),
         "recent_intros": _recent_intros(),
     }
-    tail_label = params.get("tail_label") or themes.tail_label_for(
-        params.get("range"), date_to
-    )
+    tail_end = max((e["from_date"].date() for e in tail_events
+                    if isinstance(e.get("from_date"), datetime)), default=date_to)
+    tail_label = params.get("tail_label") or themes.tail_label_for(params.get("range"), tail_end)
 
     if not _enough_events(shown, tail_events, params):
         log.info(
