@@ -1,5 +1,6 @@
 # Create a new file: unit_tests/test_crud.py
 
+import json
 import pytest
 from unittest.mock import MagicMock
 from contextlib import contextmanager
@@ -156,12 +157,42 @@ def test_get_events_by_date_and_category_includes_only_api(db_session_fixture):
     params = EventRequestParameters(
         date_from=now - timedelta(days=1),
         date_to=now + timedelta(days=10),
-        status='active',  # любой не-'all' значение → срабатывает фильтр
+        status='public',  # всё, кроме 'all', включает publicly-valid предикат
         limit=50,
     )
     result = crud_module.get_events_by_date_and_category(params)
     titles = [e['title'] for e in result['events']]
     assert 'only-api-evt' in titles
+
+
+def test_valid_events_overnight_party_only_on_start_day(db_session_fixture):
+    db = db_session_fixture
+    base = (datetime.now(MSK) + timedelta(days=5)).replace(
+        hour=0, minute=0, second=0, microsecond=0, tzinfo=None
+    )
+
+    def add(event_id, start, end):
+        db.add(Events2Posts(
+            title=event_id, event_id=event_id, status='OnlyApi', is_ready=None,
+            from_date=start, to_date=end,
+            source='test', url='', post='', full_text='', ticket_url='',
+        ))
+
+    add('party', base + timedelta(hours=23), base + timedelta(days=1, hours=6))
+    add('two-day', base + timedelta(hours=12), base + timedelta(days=1, hours=20))
+    add('long', base - timedelta(days=3), base + timedelta(days=1, hours=3))
+    db.commit()
+
+    next_day = base + timedelta(days=1)
+    params = EventRequestParameters(
+        date_from=next_day, date_to=next_day, status='public', limit=50,
+    )
+    titles = {e['title'] for e in crud_module.get_events_by_date_and_category(params)['events']}
+    assert titles == {'two-day', 'long'}
+
+    params = EventRequestParameters(date_from=base, date_to=base, status='public', limit=50)
+    titles = {e['title'] for e in crud_module.get_events_by_date_and_category(params)['events']}
+    assert titles == {'party', 'two-day', 'long'}
 
 
 # --- find_exhibition_duplicate --------------------------------------------
@@ -365,6 +396,92 @@ def test_create_event_drops_main_category_id_for_not_approved(db_session_fixture
     assert not hasattr(EventsNotApproved, 'main_category_id')
 
 
+def test_telegram_collection_saves_and_processes_each_post_once(db_session_fixture, monkeypatch):
+    from types import SimpleNamespace
+
+    from davai_s_nami_bot import celery_tasks, city_context
+
+    db = db_session_fixture
+    now = datetime.now(timezone.utc)
+    first_start = (now + timedelta(days=7)).replace(tzinfo=None).isoformat()
+    second_start = (now + timedelta(days=8)).replace(tzinfo=None).isoformat()
+    post = SimpleNamespace(
+        event_id='TG-channel-123', title='Праздничный концерт',
+        full_text='Концерт 12 декабря', url='https://t.me/channel/123',
+        from_date=now, image=None,
+    )
+    item = SimpleNamespace(
+        title=post.title, from_date=first_start, to_date=None,
+        ticket_url='', price_int=1000, price='1000 ₽', prepared_text='',
+        address='', category='Концерты',
+    )
+    second_item = SimpleNamespace(
+        **{**vars(item), 'title': 'Лекция о театре', 'from_date': second_start,
+           'category': 'Лекции'},
+    )
+    extractor = MagicMock()
+    extractor._parse_datetime.side_effect = lambda value: datetime.fromisoformat(value) if value else None
+    extractor.analyze_text.return_value = SimpleNamespace(
+        error=None, tokens=None, is_event=True, events=[item, second_item],
+    )
+    lock = MagicMock()
+    lock.acquire.return_value = True
+    monkeypatch.setattr(celery_tasks, 'redis_client', MagicMock(lock=MagicMock(return_value=lock)))
+    monkeypatch.setattr(celery_tasks, 'settings', SimpleNamespace(
+        escraper_parameters={'tg': {'channels': ['channel']}},
+        timezone='Europe/Moscow', city_name='Казань',
+    ))
+    monkeypatch.setattr(celery_tasks, 'get_msk_today', lambda: now)
+    monkeypatch.setattr(celery_tasks.events, 'run_scraper', lambda *args: [post])
+    monkeypatch.setattr(celery_tasks, 'RawTextEventExtractor', lambda: extractor)
+
+    with city_context.use_city('kzn'):
+        assert celery_tasks.collect_telegram_candidates.run()['added'] == 2
+        db.flush()
+        assert celery_tasks.collect_telegram_candidates.run()['added'] == 0
+        rows = db.query(EventsNotApproved).order_by(EventsNotApproved.id).all()
+        assert crud_module.get_not_approved_events_for_processing(db) == []
+
+    assert [(row.source, row.status, row.approved, row.city_id) for row in rows] == [
+        ('TG', 'extracted', False, 'kzn'),
+        ('telegram', 'new', False, 'kzn'),
+        ('telegram', 'new', False, 'kzn'),
+    ]
+    assert len({row.event_id for row in rows}) == 3
+    assert all(row.score is not None and row.score_breakdown for row in rows[1:])
+    assert crud_module.parse_breakdown(rows[1].score_breakdown)['repetition_penalty'] == 0
+    original = rows[0]
+    assert original.from_date is None
+    assert original.to_date == original.explored_date + timedelta(days=3)
+    assert (original.post, original.price, original.address) == ('', '', '')
+    extractor.analyze_text.assert_called_once()
+
+
+def test_telegram_auto_promotion_skips_source_messages_and_respects_score(db_session_fixture):
+    from davai_s_nami_bot.city_context import use_city
+
+    db = db_session_fixture
+    future = datetime.now(timezone.utc) + timedelta(days=2)
+    fields = dict(from_date=future, to_date=future, category='Концерты',
+                  url='https://t.me/channel/123', ticket_url='', city_id='kzn')
+    with use_city('kzn'):
+        db.add_all([
+            EventsNotApproved(**fields, event_id='TG-channel-123', title='Исходный пост',
+                              source='TG', status='extracted', score=95),
+            EventsNotApproved(**fields, event_id='TG-event-first', title='Первый концерт',
+                              source='telegram', status='new', score=80),
+            EventsNotApproved(**fields, event_id='TG-event-second', title='Второй концерт',
+                              source='telegram', status='new', score=79),
+        ])
+        db.commit()
+
+        promoted, = crud_module.auto_promote_high_score_events(db, min_score=55)
+        assert db.query(Events2Posts).filter_by(id=promoted).one().event_id == 'TG-event-first'
+        assert {row.event_id for row in db.query(EventsNotApproved).all()} == {
+            'TG-channel-123', 'TG-event-second',
+        }
+
+
 # --- get_place_reputation -----------------------------------------------------
 
 def _rep_e2p(idx, *, place_id, status):
@@ -418,3 +535,139 @@ def test_get_place_reputation_excludes_auto_rejected(db_session_fixture):
     rep = crud_module.get_place_reputation(auto_reject_threshold=39)
     assert rep[9]["rejected"] == 1
     assert rep[9]["spam"] == 1
+
+_REP_CONFIG = {"enabled": True, "repetition_penalty": -20, "repetition_window_days": 14}
+
+
+def _rep_row(title):
+    now = datetime.now(timezone.utc)
+    return EventsNotApproved(
+        title=title, event_id=f'R-{title}-{now.timestamp()}', status='new',
+        explored_date=now, from_date=now + timedelta(days=3), source='timepad',
+        url='', full_text='', ticket_url='',
+    )
+
+
+def _rescored_penalty(db, row):
+    db.refresh(row)
+    return row.score_breakdown["repetition_penalty"]
+
+
+def test_recalculate_event_score_ignores_own_title(db_session_fixture, monkeypatch):
+    db = db_session_fixture
+    monkeypatch.setattr(crud_module, '_get_scoring_config', lambda: _REP_CONFIG)
+    row = _rep_row('Концерт группы Кино в клубе')
+    db.add(row)
+    db.flush()
+
+    crud_module.recalculate_event_score(row.id, table='events_eventsnotapprovednew')
+    assert _rescored_penalty(db, row) == 0
+
+    db.add(_rep_row('Концерт группы Кино в клубе'))
+    db.flush()
+    crud_module.recalculate_event_score(row.id, table='events_eventsnotapprovednew')
+    assert _rescored_penalty(db, row) == -20
+
+
+def test_recalculate_scores_bulk_ignores_own_title(db_session_fixture, monkeypatch):
+    db = db_session_fixture
+    monkeypatch.setattr(crud_module, '_get_scoring_config', lambda: _REP_CONFIG)
+    alone = _rep_row('Лекция о советском модернизме')
+    other = _rep_row('Концерт группы Кино в клубе')
+    db.add_all([alone, other])
+    db.flush()
+
+    crud_module.recalculate_scores_bulk(
+        table='events_eventsnotapprovednew', ids=[alone.id, other.id], only_null=False
+    )
+    assert _rescored_penalty(db, alone) == 0
+    assert _rescored_penalty(db, other) == 0
+
+
+_RUN_START = datetime(2030, 6, 1, 10, 0)
+
+
+def _run_e2p(title, *, org='myth-gallery', days=20, offset=0, status='Posted', place_id=None):
+    start = _RUN_START + timedelta(days=offset)
+    return Events2Posts(
+        title=title, event_id=f'RUN-{title}-{offset}-{days}', status=status,
+        place_id=place_id, from_date=start, to_date=start + timedelta(days=days),
+        explored_date=datetime.now(timezone.utc), source='timepad',
+        url=f'https://{org}.timepad.ru/event/{offset}{days}/', post='', full_text='',
+        ticket_url='',
+    )
+
+
+def _day_ticket(title, *, org='myth-gallery', offset=5, place_id=None):
+    start = _RUN_START + timedelta(days=offset)
+    return {
+        'title': title, 'url': f'https://{org}.timepad.ru/event/9{offset}/',
+        'ticket_url': '', 'place_id': place_id,
+        'from_date': start, 'to_date': start + timedelta(hours=8),
+    }
+
+
+@pytest.mark.parametrize(
+    'event_from, event_to, expected',
+    [
+        (_RUN_START + timedelta(days=5), _RUN_START + timedelta(days=5, hours=8), True),
+        (_RUN_START - timedelta(hours=12), None, True),
+        (_RUN_START + timedelta(days=25), None, False),
+        (_RUN_START, _RUN_START + timedelta(days=20), False),
+    ],
+)
+def test_is_inside_run(event_from, event_to, expected):
+    run_to = _RUN_START + timedelta(days=20)
+    assert crud_module.is_inside_run(event_from, event_to, _RUN_START, run_to) is expected
+
+
+def test_is_inside_run_ignores_short_parents():
+    assert not crud_module.is_inside_run(
+        _RUN_START, None, _RUN_START, _RUN_START + timedelta(days=1)
+    )
+
+
+def test_find_run_parent_matches_day_ticket_of_same_organizer(db_session_fixture):
+    db = db_session_fixture
+    run = _run_e2p('🐢 Выставка «Ритмы внутреннего моря»')
+    db.add(run)
+    db.flush()
+
+    assert crud_module.find_run_parent(event=_day_ticket('🌺 Ритмы внутреннего моря')) == run.id
+    assert crud_module.find_run_parent(
+        event=_day_ticket('Ритмы внутреннего моря', org='other-gallery')
+    ) == 0
+    assert crud_module.find_run_parent(event=_day_ticket('Artist-talk «Если нашёл перо»')) == 0
+    assert crud_module.find_run_parent(
+        event=_day_ticket('Ритмы внутреннего моря', offset=30)
+    ) == 0
+
+
+def test_find_run_parent_by_place_without_organizer_host(db_session_fixture):
+    db = db_session_fixture
+    run = _run_e2p('Выставка «Тело»', place_id=901)
+    run.url = 'https://example.com/telo'
+    db.add(run)
+    db.flush()
+
+    ticket = _day_ticket('Входной билет на выставку «Тело»', place_id=901)
+    ticket['url'] = 'https://qtickets.ru/event/1'
+    assert crud_module.find_run_parent(event=ticket) == run.id
+
+
+def test_dedupe_ready_queue_demotes_day_tickets_inside_run(db_session_fixture):
+    db = db_session_fixture
+    run = _run_e2p('Выставка «Фокус: Перформанс»', status='ReadyToPost')
+    ticket = _run_e2p('Фокус: Перформанс', days=0, offset=3, status='ReadyToPost')
+    ticket.to_date = ticket.from_date + timedelta(hours=8)
+    other = _run_e2p('Artist-talk «Если нашёл перо»', days=0, offset=4, status='ReadyToPost')
+    other.to_date = other.from_date + timedelta(hours=2)
+    db.add_all([run, ticket, other])
+    db.flush()
+
+    result = crud_module.dedupe_ready_queue()
+
+    assert result['decisions'] == [
+        {'id': ticket.id, 'new_status': 'Duplicate', 'duplicate_of': run.id, 'distance': None}
+    ]
+    assert (run.status, ticket.status, other.status) == ('ReadyToPost', 'Duplicate', 'ReadyToPost')
