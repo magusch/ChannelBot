@@ -132,13 +132,14 @@ class Telegram(BaseClient):
         crud.add_posted_event_to_dsn_bot(event, message.message_id)
 
         post_url = self.channel_link + f"/{message.message_id}" if self.channel_link else message.message_id
-        crud.set_post_url(event_id=event.event_id, post_url=post_url)
+        crud.set_post_url(row_id=getattr(event, 'id', None), event_id=event.event_id, post_url=post_url)
         try:
             if event.main_category_id == 11:
                 crud.add_exhibition_to_dsn_bot(event, message.message_id)
         except Exception as e:
             print("Error adding exhibition to DSN bot")
             print(e)
+        return message
 
     @staticmethod
     def _inline_keyboard(buttons):

@@ -1,4 +1,6 @@
 import json
+import tempfile
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request, Depends, Response
 from fastapi.concurrency import run_in_threadpool
@@ -6,7 +8,7 @@ from fastapi import HTTPException, status
 
 from ..pydantic_models import EventOut, EventRequestParameters, EventFeedParameters
 from ..celery_app import redis_client
-from .. import crud
+from .. import crud, clients, utils
 from ..database.models import Events2Posts
 from .city import city_of, enter_city_of, use_city
 from .dependencies import (
@@ -139,6 +141,92 @@ def remake_post(event_id: int, save: bool = False):
             status_code=status.HTTP_404_NOT_FOUND, detail="Event not found"
         )
     return {"status": "success", "result": result}
+
+
+def _publish_event_now(event_id: int, city: str):
+    with tempfile.TemporaryDirectory(prefix="channelbot-publish-") as directory:
+        claim = crud.claim_event_for_posting(event_id, allowed_statuses=("ReadyToPost", "Error"))
+        if claim["reason"] == "not_found":
+            raise HTTPException(status_code=404, detail="Event not found")
+        if claim["reason"]:
+            raise HTTPException(status_code=409, detail="Event already published, publishing or ineligible")
+
+        event = claim["event"]
+        sending = False
+        problem = "Could not initialize Telegram client"
+        try:
+            telegram = clients.Telegram()
+            destination = telegram.constants["prod"]["destination_id"]
+            problem = "No Telegram channel configured for this city"
+            if not destination:
+                raise ValueError(problem)
+            problem = "Could not verify Telegram channel"
+            chat = telegram._client.get_chat(destination)
+            if chat.type != "channel":
+                problem = "Configured Telegram destination is not a channel"
+                raise ValueError(problem)
+            if not (event.post or "").strip():
+                problem = "Event has no post text"
+                raise ValueError(problem)
+            image_path = None
+            if event.image or event.image_upload:
+                problem = "Could not prepare the event image"
+                image_path = utils.prepare_image(
+                    event.image, s3_key=event.image_upload, name=f"{directory}/image"
+                )
+                if not image_path:
+                    raise ValueError(problem)
+            sending = True
+            message = telegram.send_post(event=event, image_path=image_path)
+        except Exception as exc:
+            # Only a definite rejection permits a retry after starting the send.
+            result = getattr(exc, "result_json", None) or {}
+            rejected = result.get("error_code") in (400, 401, 403, 404, 413, 429)
+            if sending and not rejected:
+                problem = "Telegram delivery outcome is unknown. Check the channel before retrying."
+                state = "Publishing"
+            else:
+                problem = result.get("description") or problem
+                state = "Error"
+            crud.update_event_posting_state(event.id, state, error_message=problem)
+            raise HTTPException(status_code=502, detail=problem) from exc
+
+        try:
+            saved = crud.update_event_posting_state(
+                event.id, "Posted", post_date=datetime.now(timezone.utc)
+            )
+            if not saved:
+                raise RuntimeError("Event disappeared")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Telegram published message {message.message_id}, but saving failed. Do not retry.",
+            ) from exc
+
+    link = telegram.channel_link
+    return {
+        "status": "success",
+        "event_id": event_id,
+        "city": city,
+        "message_id": message.message_id,
+        "post_url": f"{link}/{message.message_id}" if link else str(message.message_id),
+    }
+
+
+@router.post(
+    "/{event_id}/publish-now",
+    dependencies=[Depends(verify_token)],
+    summary="Publish an event now",
+    description="Immediately publish an event to the Telegram channel of its city.",
+)
+async def publish_event_now(event_id: int, request: Request, city: str):
+    if not city.strip():
+        raise HTTPException(status_code=400, detail="city is required")
+    await log_api_request(request, {"event_id": event_id, "city": city})
+    resolved_city = await enter_city_of(Events2Posts, [event_id])
+    if resolved_city != city.strip().lower():
+        raise HTTPException(status_code=400, detail="city does not match event")
+    return await run_in_threadpool(_publish_event_now, event_id, resolved_city)
 
 
 @router.get(

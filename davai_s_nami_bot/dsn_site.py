@@ -24,17 +24,16 @@ def next_event_to_channel():
     - Datetime now is similar to `post_date`
     """
     events = crud.get_event_to_post_now(require_prepared=current_city() == "spb")
-
     if events is None or len(events) == 0:
-        event = None
-    else:
-        # Events are already filtered by status and sorted by queue in the database query
-        event = events[0]
-        crud.set_status(
-            event_id=event.event_id, status="Posted"
-        )
+        return None
 
-    return event
+    # Claim the selected row atomically so an API-triggered post cannot claim it
+    # at the same time. If another sender won the race, try the next candidate.
+    for candidate in events:
+        claim = crud.claim_event_for_posting(candidate.id, claim_status="Posted")
+        if claim.get("event"):
+            return claim["event"]
+    return None
 
 
 def get_new_events(events: List[Event]) -> List[Event]:

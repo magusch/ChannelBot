@@ -219,6 +219,7 @@ def _record_daily_task_run(sender=None, task_id=None, task=None, state=None, **k
 @celery_app.task
 def post_to_telegram():
     log.info(f"Posting event")
+    event = None
     try:
         event = dsn_site.next_event_to_channel()
         if event is not None:
@@ -235,8 +236,8 @@ def post_to_telegram():
                     f"Failed to post event {event.event_id}: {error_detail}\n"
                     f"{traceback.format_exc()}"
                 )
-                crud.set_status(
-                    event_id=event.event_id, status="Error", error_message=error_detail
+                crud.update_event_posting_state(
+                    row_id=event.id, status="Error", error_message=error_detail
                 )
                 log.info(f"Event {event.event_id} marked as Error")
         else:
@@ -248,8 +249,8 @@ def post_to_telegram():
             f"{traceback.format_exc()}"
         )
         if event is not None:
-            crud.set_status(
-                event_id=event.event_id, status="Error", error_message=error_detail
+            crud.update_event_posting_state(
+                row_id=event.id, status="Error", error_message=error_detail
             )
             log.info(f"Event {event.event_id} marked as Error (timeout)")
         raise

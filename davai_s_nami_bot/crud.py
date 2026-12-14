@@ -1747,8 +1747,15 @@ def set_status(
 
 
 @db_session
-def set_post_url(db: object, event_id: str, post_url: str) -> None:
-    event = db.query(Events2Posts).filter_by(event_id=event_id).first()
+def set_post_url(
+    db: object, event_id: str = None, post_url: str = None, row_id: int = None
+) -> None:
+    query = db.query(Events2Posts)
+    event = (
+        query.filter(Events2Posts.id == row_id).first()
+        if row_id is not None
+        else query.filter_by(event_id=event_id).first()
+    )
     if event:
         event.post_url = post_url
         bd = dict(parse_breakdown(event.score_breakdown) or {})
@@ -1758,6 +1765,50 @@ def set_post_url(db: object, event_id: str, post_url: str) -> None:
             publications.append(entry)
         bd['publications'] = publications
         event.score_breakdown = bd
+
+
+@db_session
+def claim_event_for_posting(
+    db, event_id: int, allowed_statuses=("ReadyToPost",), claim_status="Publishing"
+):
+    """Atomically reserve an event for one Telegram send attempt."""
+    event = (
+        db.query(Events2Posts)
+        .filter(Events2Posts.id == event_id)
+        .with_for_update()
+        .first()
+    )
+    if event is None:
+        return {"reason": "not_found"}
+    if event.post_url or event.status not in allowed_statuses:
+        return {"reason": "already_claimed" if event.status == "Publishing" else "already_posted"}
+    event.status = claim_status
+    if claim_status == "Publishing":
+        breakdown = dict(parse_breakdown(event.score_breakdown) or {})
+        breakdown.pop("error", None)
+        event.score_breakdown = breakdown or None
+    db.flush()
+    return {"reason": None, "event": Event.from_database(event)}
+
+
+@db_session
+def update_event_posting_state(
+    db, row_id: int, status: str, error_message: str = None, post_date=None
+):
+    """Update posting state by primary key and clear any stale error on success."""
+    event = db.query(Events2Posts).filter(Events2Posts.id == row_id).first()
+    if event is None:
+        return False
+    event.status = status
+    if post_date is not None:
+        event.post_date = post_date
+    breakdown = dict(parse_breakdown(event.score_breakdown) or {})
+    if error_message:
+        breakdown["error"] = {"message": error_message, "status": status}
+    else:
+        breakdown.pop("error", None)
+    event.score_breakdown = breakdown or None
+    return True
 
 
 @db_session
