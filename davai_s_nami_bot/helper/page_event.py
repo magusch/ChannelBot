@@ -5,8 +5,9 @@ import hashlib
 import ipaddress
 import json
 import re
+from html import unescape
 from typing import List, Optional, Tuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
@@ -53,7 +54,7 @@ _KNOWN_EVENT_URLS = [
     ),
     (
         "kassir",
-        re.compile(r"https?://[\w-]+\.kassir\.ru/[\w-]+/[\w-]+"),
+        re.compile(r"https?://(?!widget\.kassir\.ru/)[\w-]+\.kassir\.ru/[\w-]+/[\w-]+"),
         lambda m: m.group(0),
     ),
     (
@@ -107,8 +108,13 @@ _KNOWN_EVENT_URLS = [
 
 _TIMEPAD_WIDGET = re.compile(r"data-twf2s-event--id=[\"'](\d+)")
 _TC_WIDGET = re.compile(
-    r"ticketscloud\.com/v1/widgets/[^\"'\s]*?[?&;]event=([0-9a-f]{24})"
+    r"(?:https?:)?//ticketscloud\.(?:com|org)/v1/widgets/"
+    r"[^\"'\s<>]*?[?&;]event=([0-9a-f]{24})(?![\w-])"
 )
+_TC_EVENT_ATTR = re.compile(
+    r"""\s(?:data-)?tc-event=["']([0-9a-f]{24})["']"""
+)
+_KASSIR_WIDGET_LINK = re.compile(r"""https://widget\.kassir\.ru/\?[^"'<>\s]+""")
 
 _DROP_TAGS = [
     "script",
@@ -142,12 +148,35 @@ _SOCIAL_HOSTS = (
 )
 
 
-def route_known_url(url: str) -> Optional[Tuple[str, str]]:
+def kassir_widget_params(url: str) -> Optional[dict]:
+    if not url.startswith("https://widget.kassir.ru/?"):
+        return None
+    values = parse_qs(urlsplit(unescape(url)).query)
+    params = {
+        key: values[key][0]
+        for key in ("type", "domain", "id", "key")
+        if len(values.get(key, ())) == 1
+    }
+    if (
+        params.get("type") == "E"
+        and re.fullmatch(r"[a-z0-9-]+\.kassir\.ru", params.get("domain", ""))
+        and re.fullmatch(r"[0-9]{1,12}", params.get("id", ""))
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", params.get("key", ""))
+    ):
+        return params
+    return None
+
+
+def route_known_url(url: str, tc_partner: Optional[str] = None) -> Optional[Tuple[str, str]]:
     """URL of a source we scrape → (parser key, canonical URL), else None."""
     for key, pattern, canonical in _KNOWN_EVENT_URLS:
         m = pattern.match(url.strip())
         if m:
             return key, canonical(m)
+    if tc_partner and (match := _TC_WIDGET.match(url.strip())):
+        return "ticketscloud", f"https://{tc_partner}.ticketscloud.org/e/{match.group(1)}"
+    if params := kassir_widget_params(url.strip()):
+        return "kassir_widget", f"https://widget.kassir.ru/?{urlencode(params)}"
     return None
 
 
@@ -161,15 +190,19 @@ def ticket_links(html: str, tc_partner: Optional[str] = None) -> List[Tuple[str,
             found.append((m.start(), key, canonical(m)))
     for m in _TIMEPAD_WIDGET.finditer(html):
         found.append((m.start(), "timepad", f"https://timepad.ru/event/{m.group(1)}/"))
+    for m in _KASSIR_WIDGET_LINK.finditer(html):
+        if route := route_known_url(m.group()):
+            found.append((m.start(), *route))
     if tc_partner:
-        for m in _TC_WIDGET.finditer(html):
-            found.append(
-                (
-                    m.start(),
-                    "ticketscloud",
-                    f"https://{tc_partner}.ticketscloud.org/e/{m.group(1)}",
+        for pattern in (_TC_WIDGET, _TC_EVENT_ATTR):
+            for m in pattern.finditer(html):
+                found.append(
+                    (
+                        m.start(),
+                        "ticketscloud",
+                        f"https://{tc_partner}.ticketscloud.org/e/{m.group(1)}",
+                    )
                 )
-            )
     seen, result = set(), []
     for _, key, url in sorted(found):
         if url not in seen:

@@ -134,13 +134,17 @@ def _parser_call(key: str, url: str):
     """Our escraper parser for ``key`` → ParserEvent or None."""
     if key.startswith("cfg:"):
         return _cfg_parser_call(key.removeprefix("cfg:"), url)
+    if key == "kassir_widget":
+        return _kassir_widget_call(url)
     if key == "tripster":
         parser = events_new.get_tripster_parser()
         kwargs = {"exp_url": url}
+    elif key == "ticketscloud":
+        parser = events_new.Ticketscloud(use_proxy=events_new._use_proxy(key))
+        kwargs = {"event_url": url, "city": settings.city_name}
     else:
         parser = {
             "timepad": events_new.timepad_parser,
-            "ticketscloud": events_new.ticketscloud_parser,
             "radario": events_new.radario_parser,
             "qtickets": events_new.qt_parser,
             "kassir": events_new.kassir_parser,
@@ -161,6 +165,56 @@ def _parser_call(key: str, url: str):
         return None
     event = events_new.ParserEvent.from_parser(raw).to_dict()
     return event if event.get("title") and event.get("from_date") else None
+
+
+def _kassir_widget_call(url: str):
+    params = page_event.kassir_widget_params(url)
+    if not params:
+        return None
+    session_id = params["id"]
+    proxy = os.environ.get("PROXY") if events_new._use_proxy("kassir") else None
+    try:
+        response = requests.get(
+            f"https://api.kassir.ru/api/event-page-kit/{session_id}",
+            params={
+                "domain": params["domain"],
+                "widgetKey": params["key"],
+                "platformState": "website",
+            },
+            proxies={"http": proxy, "https": proxy} if proxy else None,
+            timeout=(5, 8),
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            log.info("Kassir widget session %s returned HTTP %s", session_id, response.status_code)
+            return None
+        body = response.json()
+        payload = body.get("data") or body
+        session = payload.get("event") or {}
+        if str(session.get("id")) != session_id or not session.get("dateRange"):
+            return None
+        activity = payload.get("activity") or {}
+        parser = events_new.Kassir(use_proxy=False)
+        raw = parser.parse(
+            {
+                "activity": {**activity, **session, "priceRange": session.get("priceRange") or {}},
+                "venue": session.get("venue") or {},
+                "city": params["domain"],
+            },
+            tags=events_new.ALL_EVENT_TAGS,
+        )
+        candidate = events_new.ParserEvent.from_parser(raw).to_dict()
+        price_range = session.get("priceRange") or {}
+        minimum, maximum = price_range.get("min"), price_range.get("max")
+        if type(minimum) in (int, float) and 0 <= minimum < 2**31:
+            candidate["price_int"] = int(minimum)
+            if type(maximum) in (int, float) and minimum < maximum < 2**31:
+                candidate["price"] = f"{minimum:g}–{maximum:g}₽"
+        candidate["ticket_url"] = url
+        return candidate if candidate.get("title") and candidate.get("from_date") else None
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
+        log.info("Kassir widget session %s unavailable: %s", session_id, type(exc).__name__)
+        return None
 
 
 def _cfg_parser_call(site: str, url: str):
@@ -196,7 +250,18 @@ def _cfg_parser_call(site: str, url: str):
             tags=events_new.ALL_EVENT_TAGS,
         )
         if raw and raw.title and raw.date_from and raw.is_registration_open:
-            return events_new.ParserEvent.from_parser(raw).to_dict()
+            event = events_new.ParserEvent.from_parser(raw)
+            data = event.to_dict()
+            if not _valid_price(event.price_int) and page_event.kassir_widget_params(
+                event.ticket_url or ""
+            ):
+                candidate = _kassir_widget_call(event.ticket_url)
+                if (
+                    candidate and candidate["from_date"] == event.from_date
+                    and _matching_cfg_candidate(event, [candidate])
+                ):
+                    _merge_cfg_candidate(data, candidate, event.url, candidate["ticket_url"])
+            return data
     except (FetchError, requests.RequestException, ValueError) as exc:
         log.info("CFG URL lookup failed for %s: %s", site, type(exc).__name__)
     return None
@@ -262,7 +327,8 @@ class UrlEventExtractor:
         url = url.strip()
         result = ExtractionResult(url=url)
 
-        known = page_event.route_known_url(url)
+        tc_partner = getattr(events_new.vibe_parser, "partner", None)
+        known = page_event.route_known_url(url, tc_partner)
         if known:
             if known[0].startswith("cfg:"):
                 site = events_new.CFG_SITES.get(known[0].removeprefix("cfg:"))
@@ -280,7 +346,6 @@ class UrlEventExtractor:
             result.error = f"fetch: {e}"
             return result
 
-        tc_partner = getattr(events_new.vibe_parser, "partner", None)
         links = page_event.ticket_links(html, tc_partner=tc_partner)
         if 0 < len(links) <= MAX_WIDGET_LINKS:
             found = [e for e in (_parser_call(k, u) for k, u in links) if e]
@@ -303,7 +368,8 @@ class UrlEventExtractor:
         if not event.url or not event.from_date:
             return event
         data = event.to_dict()
-        known = page_event.route_known_url(event.url)
+        tc_partner = getattr(events_new.vibe_parser, "partner", None)
+        known = page_event.route_known_url(event.url, tc_partner)
         if known and not known[0].startswith("cfg:"):
             parsed = _parser_call(*known)
             candidate = _matching_cfg_candidate(event, [parsed]) if parsed else {}
@@ -314,19 +380,25 @@ class UrlEventExtractor:
                 if _valid_price(data.get("price_int")):
                     return events_new.ParserEvent(**data)
 
+        explicit_ticket = data.get("ticket_url")
+        if explicit_ticket == event.url:
+            explicit_ticket = None
+        ticket_route = (
+            page_event.route_known_url(explicit_ticket, tc_partner) if explicit_ticket else None
+        )
         try:
             final_url, html = self.fetch(event.url)
         except (FetchError, requests.RequestException, ValueError):
             log.info("CFG event page unavailable for %s", event.event_id)
-            return events_new.ParserEvent(**data)
+            if not ticket_route or ticket_route[0] != "kassir_widget":
+                return events_new.ParserEvent(**data)
+            final_url, html = event.url, ""
 
         self._merge_cfg_jsonld(event, data, final_url, html)
-        tc_partner = getattr(events_new.vibe_parser, "partner", None)
         links = page_event.ticket_links(html, tc_partner=tc_partner)
-        explicit_ticket = data.get("ticket_url")
-        if explicit_ticket in (event.url, final_url):
+        if explicit_ticket == final_url:
             explicit_ticket = None
-        ticket_route = page_event.route_known_url(explicit_ticket) if explicit_ticket else None
+            ticket_route = None
         if ticket_route:
             links = [ticket_route]
         if 0 < len(links) <= MAX_WIDGET_LINKS:
@@ -336,6 +408,8 @@ class UrlEventExtractor:
                     continue
                 candidate = _parser_call(key, url)
                 if candidate:
+                    if key == "kassir_widget" and candidate["from_date"] != event.from_date:
+                        continue
                     parsed.append(
                         {**candidate, "ticket_url": candidate.get("ticket_url") or url}
                     )
@@ -347,7 +421,7 @@ class UrlEventExtractor:
         root = soup.find("main") or soup.find("article") or soup
         checkout = [
             url for url in page_event.checkout_links(root, final_url)
-            if url not in (event.url, final_url) and not page_event.route_known_url(url)
+            if url not in (event.url, final_url) and not page_event.route_known_url(url, tc_partner)
             and urlsplit(url).fragment == ""
         ]
         pages = [(final_url, html, None)]
