@@ -17,7 +17,6 @@ from ..settings.settings_loader import settings
 from ..helper.ai.prompts import capture_prompt_calls, captured_prompt_calls, prompt_context
 from ..helper.ai_helper import AIHelper
 from .. import utils
-from ..city_context import current_city
 from davai_s_nami_bot.pydantic_models import EventRequestParameters
 
 log = logging.getLogger(__name__)
@@ -781,10 +780,10 @@ class Posting:
             platform = (schedule.get('platform') or 'telegram').lower()
             blob = self._selection_settings(generated_post) if platform in ('telegram', 'vk') else {}
             if platform == 'telegram' and blob.get('is_theme'):
-                blocks = crud.get_digest_review_blocks(
-                    blob.get('posted_ids'), include_repeats=current_city() == 'spb',
-                )
-                if blocks:
+                event_ids = blob.get('posted_ids') or []
+                conflicts = dsn_crud.get_source_conflict_ids(event_ids) if event_ids else set()
+                if conflicts:
+                    blocks = {event_id: 'факты расходятся с источником' for event_id in sorted(conflicts)}
                     crud.hold_schedule_for_review(schedule_id, blocks)
                     self.log.warning("Schedule %s held for editorial review: %s", schedule_id, blocks)
                     return {'platform': platform, 'editorial_hold': blocks}

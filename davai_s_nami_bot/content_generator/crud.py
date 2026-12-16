@@ -6,10 +6,9 @@ from .models import ContentGeneratorEventSelection, ContentGeneratorFilterSet, \
     ContentGeneratorEventSelectionSelectedEvents, ContentGeneratorPostTemplate, \
     ContentGeneratorGeneratedPost, PostingSchedule
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from sqlalchemy import func
-from ..scoring import has_source_conflict, normalize_title_tokens, parse_breakdown
 
 
 @db_session
@@ -155,66 +154,6 @@ def get_recently_used_event_ids(db, last_selections: int = 20) -> set:
         used.update(shown)
         used.update(rest[:tail])
     return used
-
-
-@db_session
-def get_individual_publications(db):
-    """Read still-relevant individual posts, including legacy rows."""
-    now = datetime.now(timezone.utc)
-    rows = db.query(
-        Events2Posts.id, Events2Posts.title, Events2Posts.place_id, Events2Posts.from_date,
-        Events2Posts.score_breakdown, Events2Posts.status,
-    ).filter(
-        Events2Posts.to_date > now,
-        Events2Posts.post_date >= now - timedelta(days=30),
-        Events2Posts.post_url != '',
-        Events2Posts.status.in_(('Posted', 'OnlyApi')),
-    ).all()
-    published = []
-    for row in rows:
-        history = (parse_breakdown(row.score_breakdown) or {}).get('publications') or []
-        individual = any(isinstance(p, dict) and p.get('kind') == 'individual' for p in history)
-        if individual or (row.status == 'Posted' and not history):
-            published.append(row._asdict())
-    return published
-
-
-def matches_individual_post(event, posted):
-    if event['id'] == posted['id']:
-        return True
-    if not event.get('place_id') or event['place_id'] != posted.get('place_id'):
-        return False
-    a, b = event.get('from_date'), posted.get('from_date')
-    if not isinstance(a, datetime) or not isinstance(b, datetime):
-        return False
-    a = a if a.tzinfo else a.replace(tzinfo=timezone.utc)
-    b = b if b.tzinfo else b.replace(tzinfo=timezone.utc)
-    if abs(a - b) > timedelta(minutes=30):
-        return False
-    title = normalize_title_tokens(event.get('title'))
-    previous = normalize_title_tokens(posted.get('title'))
-    return bool(title) and (
-        title == previous or (len(title & previous) >= 2 and len(title ^ previous) == 1)
-    )
-
-
-@db_session
-def get_digest_review_blocks(db, event_ids, *, include_repeats=True):
-    """Check saved digest items against current facts and publication history."""
-    if not event_ids:
-        return {}
-    published = get_individual_publications(db=db) if include_repeats else []
-    rows = db.query(
-        Events2Posts.id, Events2Posts.title, Events2Posts.place_id, Events2Posts.from_date,
-        Events2Posts.score_breakdown,
-    ).filter(Events2Posts.id.in_(event_ids))
-    blocked = {}
-    for row in rows:
-        if has_source_conflict(row.score_breakdown):
-            blocked[row.id] = 'факты расходятся с источником'
-        elif any(matches_individual_post(row._asdict(), post) for post in published):
-            blocked[row.id] = 'уже был отдельный пост'
-    return blocked
 
 
 def get_selection_events(event_selection_id: int, limit: int = 50) -> dict:

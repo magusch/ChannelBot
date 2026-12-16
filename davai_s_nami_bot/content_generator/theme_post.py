@@ -1302,8 +1302,6 @@ def build_theme_post(
     recent_ids = crud.get_recently_used_event_ids(
         last_selections=int(params["cooldown_selections"])
     )
-    individual_posts = crud.get_individual_publications() if city_context.current_city() == "spb" else []
-    recent_ids = set(recent_ids) | {post["id"] for post in individual_posts}
     select = (
         select_feed_events
         if str(params.get("selection") or "semantic").lower() == "feed"
@@ -1315,11 +1313,8 @@ def build_theme_post(
     )
     if pool:
         blocked = dsn_crud.get_source_conflict_ids([e["id"] for e in pool])
-        if blocked or individual_posts:
-            pool = [
-                event for event in pool if event["id"] not in blocked
-                and not any(crud.matches_individual_post(event, post) for post in individual_posts)
-            ]
+        if blocked:
+            pool = [event for event in pool if event["id"] not in blocked]
             shown, pool = _pick_shown_fresh(pool, params)
 
     reviewed = _review_theme_pool(filter_set, params, pool)
