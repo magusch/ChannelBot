@@ -6,6 +6,7 @@ import time
 from openai import OpenAI, OpenAIError
 
 from ..dsn_parameters import DSNParameters
+from .prompts import load_prompt_parameter, record_prompt_call
 
 log = logging.getLogger(__name__)
 
@@ -18,8 +19,13 @@ class GeminiEventModerator:
             api_key=api_key,
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
         )
-        self.system_message = param.site_parameters('openai_ev_moder_sys_mes', last=1)
-        self.user_message = param.site_parameters('openai_ev_moder_usr_mes', last=1)
+        self.prompt_sources = {}
+        self.system_message = load_prompt_parameter(
+            param, 'openai_ev_moder_sys_mes', self.prompt_sources,
+        )
+        self.user_message = load_prompt_parameter(
+            param, 'openai_ev_moder_usr_mes', self.prompt_sources,
+        )
         self.ai_model = param.site_parameters('gemini_model', last=1) or "gemini-2.5-flash"
         self.answer = None
 
@@ -53,15 +59,20 @@ class GeminiEventModerator:
         return []
 
     def _call_with_retry(self, system_msg, user_msg, max_retries=3):
+        messages = [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ]
         for attempt in range(max_retries):
             try:
                 completion = self.client.chat.completions.create(
                     model=self.ai_model,
                     temperature=0.7,
-                    messages=[
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": user_msg},
-                    ],
+                    messages=messages,
+                )
+                record_prompt_call(
+                    "event_moderation", self.ai_model, messages, getattr(completion, "model", None),
+                    sources=self.prompt_sources,
                 )
                 return completion.choices[0].message.content
             except OpenAIError as e:

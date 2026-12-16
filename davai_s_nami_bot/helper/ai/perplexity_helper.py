@@ -1,17 +1,55 @@
 import datetime
+import logging
 import os
 import requests
 
 from ...settings.settings_loader import settings
+from .prompts import code_prompt_default, load_prompt_parameter, record_prompt_call
+
+log = logging.getLogger(__name__)
 
 
 class PerplexityHelper:
-    def __init__(self, dsn_param):
+    def __init__(self, dsn_param, task=None):
         self.api_key = os.environ.get("PERPLEXITY_API")
-        self.system_message = dsn_param.site_parameters('openai_system_message', last=1)
-        self.user_message = dsn_param.site_parameters('openai_user_message', last=1)
-        self.model = dsn_param.site_parameters('perplexity_model', last=1) or "sonar-pro"
+        self.prompt_sources = {}
+        self.system_message = load_prompt_parameter(
+            dsn_param, 'openai_system_message', self.prompt_sources,
+        )
+        self.user_message = load_prompt_parameter(
+            dsn_param, 'openai_user_message', self.prompt_sources,
+        )
+        self.model = dsn_param.task_parameter('perplexity_model', task) or "sonar-pro"
         self.answer = None
+
+    def generate_text(self, system_prompt, user_prompt, *, max_tokens=2000, require_complete=False):
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        response = requests.post(
+            "https://api.perplexity.ai/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json={
+                "model": self.model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+            },
+            timeout=75,
+        )
+        response.raise_for_status()
+        data = response.json()
+        record_prompt_call("text_generation", self.model, messages, data.get("model"))
+        choice = data['choices'][0]
+        finish_reason = choice.get('finish_reason')
+        usage = data.get('usage') or {}
+        log.info(
+            "generate_text: provider=perplexity model=%s finish_reason=%s tokens_in=%s tokens_out=%s",
+            self.model, finish_reason, usage.get('prompt_tokens'), usage.get('completion_tokens'),
+        )
+        if require_complete and finish_reason not in ('stop', None):
+            raise ValueError(f"incomplete AI response: {finish_reason}")
+        return choice['message']['content']
 
     def ai_balance(self):
         headers = {
@@ -97,7 +135,16 @@ class PerplexityHelper:
 
         response = requests.post(url, json=payload, headers=headers)
         response.raise_for_status()
-        self.answer = response.json()["choices"][0]["message"]["content"]
+        data = response.json()
+        sources = self.prompt_sources.copy()
+        if not self.system_message:
+            code_prompt_default("openai_system_message", system_message, sources)
+        if not self.user_message:
+            code_prompt_default("openai_user_message", user_message, sources)
+        record_prompt_call(
+            "event_copywriting", self.model, messages, data.get("model"), sources=sources,
+        )
+        self.answer = data["choices"][0]["message"]["content"]
         return self.answer
 
     def parse_ai_answer(self):
