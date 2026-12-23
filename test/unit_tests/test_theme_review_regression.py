@@ -11,7 +11,6 @@ def review_setup(monkeypatch):
     monkeypatch.setattr(theme_post.settings, 'content_generator', {
         'theme_review_enabled': True,
     })
-    monkeypatch.setattr(theme_post.crud, 'get_individual_publications', lambda: [])
     monkeypatch.setattr(theme_post.dsn_crud, 'get_source_conflict_ids', lambda ids: set())
     events = [
         {'id': 101, 'title': 'Первое', 'full_text': 'Описание', 'score': 95},

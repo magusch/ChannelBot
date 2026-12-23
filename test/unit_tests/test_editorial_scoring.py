@@ -1,4 +1,6 @@
 import json
+import logging
+from unittest.mock import Mock
 from datetime import datetime, timedelta, timezone, time
 
 import pytest
@@ -8,6 +10,7 @@ from davai_s_nami_bot.scoring import (
     has_source_conflict,
 )
 from davai_s_nami_bot import crud
+from davai_s_nami_bot.content_generator import services
 from davai_s_nami_bot.database.models import Events2Posts, PostingTime
 
 
@@ -101,29 +104,38 @@ def test_individual_publication_blocks_later_return(db_session_fixture):
     assert row.score_breakdown['publications'][0]['kind'] == 'individual'
 
 
-def test_scheduled_digest_is_held_before_telegram_when_event_was_published(monkeypatch):
-    import logging
-    from unittest.mock import Mock
-    from davai_s_nami_bot.content_generator import services
-
-    monkeypatch.setattr(services, 'current_city', lambda: 'spb')
+@pytest.mark.parametrize('conflict', [False, True])
+def test_scheduled_digest_allows_individual_post_unless_facts_conflict(monkeypatch, db_session_fixture, conflict):
+    breakdown = {'publications': [{'kind': 'individual', 'url': 'https://t.me/test/42'}]}
+    if conflict:
+        breakdown['fact_check'] = {'status': 'conflict'}
+    row = event_row(42, status='Posted', post_url='https://t.me/test/42',
+                    post_date=datetime.now(timezone.utc), score_breakdown=breakdown)
+    db_session_fixture.add(row)
+    db_session_fixture.commit()
+    get_conflicts = crud.get_source_conflict_ids
+    monkeypatch.setattr(
+        crud, 'get_source_conflict_ids', lambda ids: get_conflicts(db=db_session_fixture, event_ids=ids),
+    )
     monkeypatch.setattr(services.crud, 'get_schedule_by_id', lambda _id: {
         'scheduled_time': datetime.now(timezone.utc), 'generated_post_id': 2,
         'platform': 'telegram', 'is_posted': False,
     })
     monkeypatch.setattr(services.crud, 'get_generated_post_by_id', lambda _id: {'content': 'Текст'})
     monkeypatch.setattr(services.Posting, '_selection_settings', lambda *_: {
-        'is_theme': True, 'posted_ids': [42],
+        'is_theme': True, 'posted_ids': [42], 'shown_ids': [42],
     })
-    blocks = {42: 'уже был отдельный пост'}
-    review = Mock(return_value=blocks)
-    monkeypatch.setattr(services.crud, 'get_digest_review_blocks', review)
     hold = Mock()
     monkeypatch.setattr(services.crud, 'hold_schedule_for_review', hold)
     result = services.Posting(logging.getLogger(__name__)).schedule_posting(1)
-    assert result == {'platform': 'telegram', 'editorial_hold': blocks}
-    review.assert_called_once_with([42], include_repeats=True)
-    hold.assert_called_once_with(1, blocks)
+    if conflict:
+        blocks = {42: 'факты расходятся с источником'}
+        assert result == {'platform': 'telegram', 'editorial_hold': blocks}
+        hold.assert_called_once_with(1, blocks)
+    else:
+        assert result['text'] == 'Текст'
+        assert result['mark_event_ids'] == [42]
+        hold.assert_not_called()
 
 
 def test_manual_source_recheck_in_kazan(monkeypatch):
