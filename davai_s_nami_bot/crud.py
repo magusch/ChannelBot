@@ -2112,7 +2112,8 @@ def compute_taste_score(
 
     Looks at the k nearest labeled events (same embedding model) within
     max_distance: really-posted (Posted with post_url) count as positive,
-    manually killed (Spam) as negative. Returns a 0-100 score from the
+    manually killed (Spam) as negative. Raw TG source messages are excluded,
+    including legacy rows in Events2Posts. Returns a 0-100 score from the
     distance-weighted positive share.
 
     Returns None when there's no embedding or fewer than min_neighbors close
@@ -2134,6 +2135,7 @@ def compute_taste_score(
         .filter(
             Events2Posts.embedding.isnot(None),
             Events2Posts.embedding_model == embedding_model,
+            Events2Posts.source.is_distinct_from("TG"),
             or_(is_posted, Events2Posts.status == 'Spam'),
         )
         .order_by(distance)
@@ -2925,31 +2927,37 @@ def reject_event_by_ai(db, event_id: int, reason: str = None):
 def get_adaptive_scoring_data(db, days: int = 30) -> dict:
     """Collect positive and negative events for adaptive scoring.
 
-    Positive: Events2Posts (all — they passed moderation).
+    Positive: Events2Posts (except legacy raw TG source messages).
     Negative: EventsNotApproved with rejected/spam/not_event/duplicate status,
-              or 'new' older than 7 days (ignored).
+              or 'new' older than 7 days (ignored), except Telegram candidates.
+    Raw Telegram source messages (TG) are an extraction inbox, not events.
 
     Returns {"positive": [dict], "negative": [dict]}
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     stale_cutoff = datetime.now(timezone.utc) - timedelta(days=7)
 
-    # Positive: all Events2Posts created in the window
+    # Positive: events created in the window, excluding legacy raw TG messages.
     pos_query = db.query(Events2Posts).filter(
         Events2Posts.explored_date >= cutoff,
+        Events2Posts.source.is_distinct_from("TG"),
     )
     positive = []
     for e in pos_query:
         positive.append({col.name: getattr(e, col.name) for col in e.__table__.columns})
 
-    # Negative: explicitly rejected + stale 'new'
+    # TG is the raw source message, while telegram is an extracted event.
+    # A non-event source message or an untouched manual-review candidate is
+    # not evidence that the Telegram event source is poor.
     neg_query = db.query(EventsNotApproved).filter(
         EventsNotApproved.explored_date >= cutoff,
+        EventsNotApproved.source.is_distinct_from("TG"),
         or_(
             EventsNotApproved.status.in_(["rejected", "not_event", "spam", "duplicate"]),
             and_(
                 EventsNotApproved.status == "new",
                 EventsNotApproved.explored_date < stale_cutoff,
+                EventsNotApproved.source.is_distinct_from("telegram"),
             ),
         ),
     )
@@ -3512,12 +3520,29 @@ def complete_telegram_post(db, post_id: int, candidates: list[dict]) -> int:
     if candidates:
         place_index = _load_place_index(db)
         scoring = _LazyScoring(db, exclude_not_approved_id=post.id)
+        from .helper.telegram_candidates import mapped_place_fallback
+
+        tg_cfg = settings.escraper_parameters.get("tg") or {}
+        mapping = tg_cfg.get("channel_place_ids") or {}
         for candidate in candidates:
+            matched_place = _match_place(place_index, candidate["address"], candidate["title"])
+            fallback = None if matched_place else mapped_place_fallback(
+                place_index, mapping, post.url, post.full_text, candidate, len(candidates)
+            )
             data = {
                 **candidate, "url": post.url, "image": post.image, "full_text": post.full_text,
                 "explored_date": post.explored_date, "source": "telegram", "status": "new",
-                "place_id": _match_place(place_index, candidate["address"], candidate["title"]),
+                "place_id": matched_place or fallback,
             }
+            if fallback:
+                # The index is already city-scoped; specify city again for the address lookup.
+                place = db.query(Place).filter(
+                    Place.id == fallback, Place.city_id == post.city_id,
+                ).one_or_none()
+                if place and place.place_address:
+                    data["address"] = place.place_address
+                elif not place:
+                    data["place_id"] = None
             scoring.apply(data)
             db.add(EventsNotApproved(**data))
     post.status = "extracted" if candidates else "not_event"
@@ -4400,27 +4425,91 @@ def route_mid_score_to_api(db, cfg: Optional[dict] = None, dry_run: bool = False
 
 
 @db_session
+def get_telegram_review_candidates(db, limit: int = 10) -> List[dict]:
+    """Preview shortlist only; source facts and venue must support the extracted start.
+
+    Prefer the next seven days, stable extracted TG IDs, a known venue, and a
+    concrete source date/time. Ambiguous or duplicate records remain manual.
+    """
+    from .helper.telegram_candidates import channel_handle, source_has_start
+
+    limit = max(0, min(10, int(limit)))
+    if not limit:
+        return []
+    now = datetime.now(timezone.utc)
+    until = now + timedelta(days=7)
+    rows = db.query(EventsNotApproved).filter(
+        EventsNotApproved.source == "telegram",
+        EventsNotApproved.event_id.like("TG-%"),
+        EventsNotApproved.status == "new",
+        EventsNotApproved.score >= 40,
+        EventsNotApproved.from_date > now,
+        EventsNotApproved.from_date <= until,
+        EventsNotApproved.place_id.isnot(None),
+    ).order_by(EventsNotApproved.from_date.asc(), EventsNotApproved.score.desc()).limit(50).all()
+    places = {row.place_id for row in rows}
+    if not places:
+        return []
+    approved = db.query(Events2Posts).filter(
+        Events2Posts.place_id.in_(places),
+        Events2Posts.status.in_(("ReadyToPost", "Posted", "OnlyApi")),
+        Events2Posts.from_date >= now - timedelta(days=1),
+        Events2Posts.from_date <= until + timedelta(days=1),
+    ).all()
+    siblings = db.query(EventsNotApproved).filter(
+        EventsNotApproved.source == "telegram",
+        EventsNotApproved.place_id.in_(places),
+        EventsNotApproved.status.in_(("new", "approved", "extracted")),
+        EventsNotApproved.from_date >= now - timedelta(days=1),
+        EventsNotApproved.from_date <= until + timedelta(days=1),
+    ).all()
+
+    def near_duplicate(a, b):
+        if not a.from_date or not b.from_date or a.place_id != b.place_id:
+            return False
+        return (abs(a.from_date - b.from_date) <= timedelta(hours=12)
+                and title_containment(a.title, b.title) >= 0.8)
+
+    checked = []
+    for row in rows:
+        if not re.fullmatch(r"TG-[0-9a-f]{24}", row.event_id or ""):
+            continue
+        if not channel_handle(row.url) or not source_has_start(row.full_text, row.from_date):
+            continue
+        if any(near_duplicate(row, event) or row.event_id == event.event_id
+               for event in approved):
+            continue
+        if any(other.id != row.id and near_duplicate(row, other)
+               for other in siblings):
+            # Both candidates need reconciliation; do not silently select a winner.
+            continue
+        checked.append(row)
+        if len(checked) == limit:
+            break
+    return [{field: getattr(row, field) for field in _default_event_fields(EventsNotApproved)}
+            for row in checked]
+
+
+@db_session
 def get_mid_score_events_sample(
-    db, min_score: int = 40, max_score: int = 69, sample_size: int = 10
+    db, min_score: int = 40, max_score: int = 69, sample_size: int = 10,
+    exclude_telegram: bool = False,
 ) -> List[dict]:
     """Random sample of mid-score events for AI moderation."""
     from sqlalchemy.sql.expression import func as sql_func
 
     msk_now = datetime.now(timezone.utc) + timedelta(hours=3)
 
-    events = (
-        db.query(EventsNotApproved)
-        .filter(
-            EventsNotApproved.score >= min_score,
-            EventsNotApproved.score <= max_score,
-            EventsNotApproved.from_date > msk_now,
-            EventsNotApproved.status.in_(['new', 'extracted']),
-            EventsNotApproved.source != 'TG',
-        )
-        .order_by(sql_func.random())
-        .limit(sample_size)
-        .all()
+    query = db.query(EventsNotApproved).filter(
+        EventsNotApproved.score >= min_score,
+        EventsNotApproved.score <= max_score,
+        EventsNotApproved.from_date > msk_now,
+        EventsNotApproved.status.in_(['new', 'extracted']),
+        EventsNotApproved.source != 'TG',
     )
+    if exclude_telegram:
+        query = query.filter(EventsNotApproved.source != "telegram")
+    events = query.order_by(sql_func.random()).limit(sample_size).all()
 
     return [
         {field: getattr(e, field) for field in _default_event_fields(EventsNotApproved)}

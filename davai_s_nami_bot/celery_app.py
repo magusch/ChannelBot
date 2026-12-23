@@ -73,6 +73,14 @@ def _shift(schedule, offset_minutes):
     )
 
 
+def telegram_collection_enabled() -> bool:
+    """Use the same per-city gate for beat and daily catch-up."""
+    telegram = settings.escraper_parameters.get("tg") or {}
+    return bool(telegram.get("enabled", True)
+                and telegram.get("collect_enabled")
+                and telegram.get("channels"))
+
+
 def _city_beat_schedules():
     """Beat entries of the current city (settings resolve per city)."""
     beat_schedules = {
@@ -90,8 +98,7 @@ def _city_beat_schedules():
         },
     }
 
-    telegram = settings.escraper_parameters.get('tg') or {}
-    if telegram.get('collect_enabled') and telegram.get('channels'):
+    if telegram_collection_enabled():
         beat_schedules['collect-telegram-candidates'] = {
             'task': 'davai_s_nami_bot.celery_tasks.collect_telegram_candidates',
             'schedule': crontab(hour=11, minute=0),

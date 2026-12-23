@@ -111,12 +111,20 @@ def _daily_task_schedule():
         ('davai_s_nami_bot.celery_tasks.auto_promote_by_score',
          5, 0, None, settings.auto_promote_kwargs()),
         ('davai_s_nami_bot.celery_tasks.auto_moderate_mid_score_events',
-         5, 10, {1, 3, 5}, {'min_score': 40, 'max_score': 69, 'sample_size': 10}),
+         5, 10, {1, 3, 5}, {'min_score': 40, 'max_score': 69,
+                          'sample_size': settings.auto_moderate_sample_size}),
         ('davai_s_nami_bot.celery_tasks.embed_unembedded_events',
          5, 45, None, {'limit': 100, 'table': 'both'}),
         ('davai_s_nami_bot.celery_tasks.dedupe_channel_queue',
          5, 50, None, {}),
     ]
+    from davai_s_nami_bot.celery_app import telegram_collection_enabled
+
+    if telegram_collection_enabled():
+        schedule.append((
+            "davai_s_nami_bot.celery_tasks.collect_telegram_candidates",
+            11, 0, None, {},
+        ))
     if (settings.route_unschedulable or {}).get('enabled'):
         schedule.append(('davai_s_nami_bot.celery_tasks.route_unschedulable_events',
                          6, 10, None, {}))
@@ -166,9 +174,12 @@ def _signal_city(task):
     return _task_city(task) or city_context.DEFAULT_CITY
 
 
-def _tracked_daily_task_names() -> set:
+def _tracked_daily_task_names(city: str = None) -> set:
     try:
-        return {row[0] for row in _daily_task_schedule()}
+        # Postrun city context can already be reset by the Celery signal.
+        # Resolve optional tasks (e.g. Telegram) in the task header city.
+        with city_context.use_city(city or city_context.current_city()):
+            return {row[0] for row in _daily_task_schedule()}
     except Exception:
         log.exception("Failed to build tracked daily task name set")
         return set()
@@ -182,7 +193,7 @@ def _mark_daily_task_started(sender=None, task_id=None, task=None, **kwargs):
     never fires — but this marker survives, so catch-up will not retry the job.
     Uses NX so we don't clobber a postrun marker on out-of-order signal delivery.
     """
-    if task is None or task.name not in _tracked_daily_task_names():
+    if task is None or task.name not in _tracked_daily_task_names(_signal_city(task)):
         return
     try:
         today = get_msk_today().date()
@@ -203,7 +214,7 @@ def _record_daily_task_run(sender=None, task_id=None, task=None, state=None, **k
     Overwrites the `started` marker set by `task_prerun` with the final state,
     purely for visibility — catch-up already skips on any non-empty marker.
     """
-    if task is None or task.name not in _tracked_daily_task_names():
+    if task is None or task.name not in _tracked_daily_task_names(_signal_city(task)):
         return
     try:
         today = get_msk_today().date()
@@ -837,9 +848,11 @@ def ai_moderate_events(events_for_moderation=[], example_of_good_events=[]):
         parameters = EventRequestParameters(**params).with_defaults()
         example_of_good_events = crud.get_events_by_date_and_category(parameters)
 
+    from .helper.telegram_candidates import review_ids_from_input
+
     approved_ids = moderator.moderate_events(events_for_moderation, example_of_good_events)
 
-    return approved_ids
+    return review_ids_from_input(approved_ids, events_for_moderation)
 
 
 @celery_app.task
@@ -1517,12 +1530,37 @@ def auto_moderate_mid_score_events(
     # Auto-reject junk (score < min_score)
     rejected_count = crud.auto_reject_low_score_events(max_score=min_score - 1)
     log.info(f"Auto-rejected {rejected_count} events with score < {min_score}")
-    if sample_size <= 0:
-        return {"rejected_count": rejected_count, "moderated_count": 0, "approved_ids": []}
+    # Optional Telegram-only preview: never auto-approve these uncertain source records.
+    # Keeps the existing moderator and task, with bounded suggestions in its result/log.
+    tg_cfg = settings.escraper_parameters.get("tg") or {}
+    try:
+        preview_limit = max(0, min(10, int(tg_cfg.get("review_preview_limit", 0))))
+    except (ValueError, TypeError):
+        preview_limit = 0
+    preview = {}
+    if preview_limit:
+        from .helper.telegram_candidates import review_ids_from_input
 
-    # Random sample for AI moderation
+        candidates = crud.get_telegram_review_candidates(limit=preview_limit)
+        try:
+            suggestions = ai_moderate_events(candidates, []) if candidates else []
+        except Exception:
+            log.exception("Telegram review preview failed")
+            suggestions = []
+            preview["telegram_review_failed"] = True
+        preview.update({
+            "telegram_reviewed_ids": [row["id"] for row in candidates],
+            "telegram_suggested_ids": review_ids_from_input(suggestions, candidates),
+        })
+        log.info("Telegram review preview (no approval): %s", preview)
+    if sample_size <= 0:
+        return {"rejected_count": rejected_count, "moderated_count": 0,
+                "approved_ids": [], **preview}
+
+    # Preserve generic moderation, but don't auto-approve Telegram in preview mode.
     events = crud.get_mid_score_events_sample(
-        min_score=min_score, max_score=max_score, sample_size=sample_size
+        min_score=min_score, max_score=max_score, sample_size=sample_size,
+        **({"exclude_telegram": True} if preview_limit else {}),
     )
     if not events:
         log.info("No mid-score events for AI moderation")
@@ -1530,6 +1568,7 @@ def auto_moderate_mid_score_events(
             "rejected_count": rejected_count,
             "moderated_count": 0,
             "approved_ids": [],
+            **preview,
         }
 
     log.info(f"Sending {len(events)} mid-score events for AI moderation")
@@ -1542,6 +1581,7 @@ def auto_moderate_mid_score_events(
         "rejected_count": rejected_count,
         "moderated_count": len(events),
         "task_id": task.id,
+        **preview,
     }
 
 
@@ -1976,6 +2016,8 @@ def collect_telegram_candidates() -> dict[str, int]:
             known_ids.add(post.event_id)
         posts = crud.get_new_telegram_posts(now - timedelta(days=days), limit)
         if not posts:
+            log.info("Telegram collection for %s: no pending posts; %s",
+                     city_context.current_city(), stats)
             return stats
         extractor = RawTextEventExtractor()
         for post in posts:
