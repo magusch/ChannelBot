@@ -963,8 +963,8 @@ def prepare_events(parameters: dict):
 def prepare_unprepared_events(limit: int = 15):
     """Beat task: prepare events where is_ready IS NULL (draft, not yet processed by AI).
 
-    Selection is tiered (see ``crud.get_unprepared_events``): the ``limit`` is
-    split internally — queue head → random sample of nearest by date → top score.
+    Most of the existing limit goes to high editorial priority, with a small
+    reservation for imminent and oldest cards (see ``crud.get_unprepared_events``).
     """
     backfill = (
         crud.get_channel_editorial_backfill(limit=min(2, limit // 3))

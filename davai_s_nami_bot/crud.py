@@ -1,7 +1,6 @@
 import json
 import logging
 import math
-import random
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
@@ -44,6 +43,7 @@ from .scoring import (
     has_source_conflict,
     routing_locked,
     parse_breakdown,
+    publication_priority,
     resolve_category_id,
     title_containment,
 )
@@ -1017,104 +1017,67 @@ def get_approved_events(db, params):
     return event_dict_list
 
 
+def _unprepared_event_order(rows, limit, now, queue_head=None):
+    """One small deadline lane, one oldest slot, then editorial priority."""
+    if limit <= 0:
+        return []
+    priority = {e.id: publication_priority(e.score, e.score_breakdown, e.title,
+                                           e.category, e.main_category_id) for e in rows}
+    urgent_limit = max(1, limit // 5)
+    until = now + timedelta(hours=36)
+
+    def deadline(e):
+        start, end = _as_utc(e.from_date), _as_utc(e.to_date)
+        # For a running multi-day event, the end is the remaining deadline.
+        effective = [d for d in (start, end) if d and d > now]
+        if queue_head != 0:
+            post = _as_utc(e.post_date)
+            if post and now <= post < min(effective, default=until):
+                effective.append(post)
+        return min(effective, default=datetime.max.replace(tzinfo=timezone.utc))
+
+    deadlines = {e.id: deadline(e) for e in rows}
+    urgent = sorted((e for e in rows if deadlines[e.id] <= until),
+                    key=lambda e: (deadlines[e.id], -priority[e.id], e.id))[:urgent_limit]
+    chosen = {e.id for e in urgent}
+    remaining = [e for e in rows if e.id not in chosen]
+    free = limit - len(urgent)
+    ranked = sorted(remaining, key=lambda e: (-priority[e.id], deadlines[e.id], e.id))[:free]
+    if limit >= 3 and remaining:
+        oldest = min(remaining, key=lambda e: (
+            _as_utc(e.explored_date) or datetime.min.replace(tzinfo=timezone.utc), e.id,
+        ))
+        if oldest not in ranked:
+            ranked[-1] = oldest
+    return urgent + ranked
+
+
 @db_session
-def get_unprepared_events(
-    db,
-    limit: int = 15,
-    queue_head: int | None = None,
-    nearest_count: int | None = None,
-    nearest_pool_size: int | None = None,
-    top_score_count: int | None = None,
-    statuses: tuple = ("ReadyToPost",),
-):
-    """Select unprepared events (status=ReadyToPost, is_ready IS NULL) in 3 tiers:
+def get_unprepared_events(db, limit: int = 15, queue_head: int | None = None,
+                          statuses: tuple = ("ReadyToPost",)):
+    """Spend most of the existing AI-prep budget on the highest editorial priority.
 
-    1. Queue head — events with lowest ``queue`` (next to be posted; catches up
-       missed AI-prep so they're ready when their turn comes).
-    2. Nearest by date — random sample from the ``nearest_pool_size`` upcoming
-       events ordered by ``from_date``.
-    3. Top score — fill remainder with highest ``score``.
-
-    Tier sizes default to ``limit // 3`` each (so ``limit=15`` → 5 / 5 / 5).
-    Pass explicit tier kwargs to override. Result is deduplicated across tiers
-    and capped at ``limit``.
+    ``queue_head=0`` excludes scheduled post times in the API-only queue, while
+    still reserving capacity for events starting (or ending) soon.
     """
-    if queue_head is None:
-        queue_head = limit // 3
-    if nearest_count is None:
-        nearest_count = limit // 3
-    if top_score_count is None:
-        top_score_count = max(0, limit - queue_head - nearest_count)
-    if nearest_pool_size is None:
-        nearest_pool_size = max(nearest_count * 3, 15)
-
-    base_filters = [
-        Events2Posts.is_ready.is_(None),
-        Events2Posts.status.in_(tuple(statuses)),
-        func.coalesce(Events2Posts.score_breakdown['fact_check']['status'].as_string(), '') != 'conflict',
-        func.coalesce(Events2Posts.to_date, Events2Posts.from_date)
-        >= datetime.now(timezone.utc),
-    ]
-
-    selected: list = []
-    seen_ids: set = set()
-
-    def _take(rows, cap=None):
-        for row in rows:
-            if cap is not None and len(selected) >= cap:
-                break
-            if row.id in seen_ids:
-                continue
-            seen_ids.add(row.id)
-            selected.append(row)
-
-    # Tier 1: queue head — events about to be posted that still need AI prep.
-    if queue_head > 0:
-        rows = (
-            db.query(Events2Posts)
-            .filter(*base_filters, Events2Posts.queue.isnot(None))
-            .order_by(asc(Events2Posts.queue))
-            .limit(queue_head)
-            .all()
-        )
-        _take(rows, cap=limit)
-
-    # Tier 2: random sample from nearest upcoming events by from_date.
-    if nearest_count > 0 and len(selected) < limit:
-        now = datetime.now(timezone.utc)
-        filters = list(base_filters) + [
-            Events2Posts.from_date.isnot(None),
-            Events2Posts.from_date >= now,
-        ]
-        if seen_ids:
-            filters.append(~Events2Posts.id.in_(seen_ids))
-        pool = (
-            db.query(Events2Posts)
-            .filter(*filters)
-            .order_by(asc(Events2Posts.from_date))
-            .limit(nearest_pool_size)
-            .all()
-        )
-        if pool:
-            sample = random.sample(pool, min(nearest_count, len(pool)))
-            _take(sample, cap=limit)
-
-    # Tier 3: fill remainder with top-scoring events.
-    if top_score_count > 0 and len(selected) < limit:
-        remaining = limit - len(selected)
-        filters = list(base_filters) + [Events2Posts.score.isnot(None)]
-        if seen_ids:
-            filters.append(~Events2Posts.id.in_(seen_ids))
-        rows = (
-            db.query(Events2Posts)
-            .filter(*filters)
-            .order_by(desc(Events2Posts.score))
-            .limit(min(top_score_count, remaining))
-            .all()
-        )
-        _take(rows, cap=limit)
-
-    return _prep_event_dicts(selected)
+    if limit <= 0:
+        return []
+    now = datetime.now(timezone.utc)
+    event = Events2Posts
+    rows = db.query(event).options(load_only(
+        event.id, event.title, event.category, event.main_category_id, event.score,
+        event.score_breakdown, event.post_date, event.from_date, event.to_date, event.explored_date,
+    )).filter(
+        event.is_ready.is_(None), event.status.in_(tuple(statuses)),
+        func.coalesce(event.score_breakdown['fact_check']['status'].as_string(), '') != 'conflict',
+        func.coalesce(event.to_date, event.from_date) >= now,
+    ).all()
+    selected = _unprepared_event_order(rows, limit, now, queue_head)
+    if not selected:
+        return []
+    ids = [e.id for e in selected]
+    cards = {e.id: e for e in db.query(event).options(joinedload(event.place)).filter(event.id.in_(ids)).all()}
+    return _prep_event_dicts(cards[i] for i in ids if i in cards)
 
 
 def _prep_event_dicts(rows):
@@ -4888,6 +4851,11 @@ def _channel_schedule_plan(rows, slots, cfg, now):
             (e.status == 'ReadyToPost' or (not preserve and not slots_only
              and can_return_to_channel(e.status, e.score, e.score_breakdown)))]
     chosen = list(fixed)
+    priority = {
+        e.id: publication_priority(e.score, e.score_breakdown, e.title, e.category,
+                                   getattr(e, 'main_category_id', None))
+        for e in rows
+    }
 
     def place(event_id, seen):
         for index in reversed(windows[event_id]):
@@ -4909,7 +4877,7 @@ def _channel_schedule_plan(rows, slots, cfg, now):
             diversity = 8 if talks >= allowance and is_talk_event(e.title, e.category) else 0
             incumbent = int(cfg.get('switch_margin', 5)) if e.status == 'ReadyToPost' else 0
             prepared = bool(e.is_ready) if editorial else False
-            return (prepared, (e.score or 0) + incumbent - diversity, -e.id)
+            return (prepared, priority[e.id] + incumbent - diversity, -e.id)
         event = max(pool, key=rank)
         pool.remove(event)
         if place(event.id, set()):
@@ -4928,7 +4896,7 @@ def _channel_schedule_plan(rows, slots, cfg, now):
             repeated = previous[0] if len(previous) == 2 and previous[0] == previous[1] else None
             event_id = min(eligible, key=lambda i: (
                 repeated is not None and by_id[i].main_category_id == repeated,
-                deadlines[i], -(by_id[i].score or 0), i,
+                deadlines[i], -priority[i], i,
             ))
             compact[index] = event_id
             pending.remove(event_id)
@@ -4958,7 +4926,7 @@ def _channel_schedule_plan(rows, slots, cfg, now):
         result['alternatives'] = [
             {'post_date': times[i].isoformat(), 'event_id': owners[i], 'candidates': [
                 {'id': e.id, 'title': e.title, 'score': e.score}
-                for e in sorted(ready, key=lambda e: (-(e.score or 0), e.id))
+                for e in sorted(ready, key=lambda e: (-priority[e.id], e.id))
                 if e.id not in protected and e.id != owners[i] and e.is_ready
                 and i in windows[e.id]
             ][:3]}

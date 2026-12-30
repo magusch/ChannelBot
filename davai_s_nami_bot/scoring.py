@@ -689,6 +689,40 @@ def rating_bonus(value):
     return -5 if value < 40 else -2 if value < 60 else 0 if value < 75 else 3 if value < 90 else 5
 
 
+
+_COVER_TITLE = re.compile(
+    r"\b(?:кавер(?:ы|ов|ам|ами|ах|ный|ная|ное|ные)?|трибь?ют(?:ы|а|ов|ный|ная)?|"
+    r"tribute|cover[\s-]+(?:band|concert|show))\b", re.IGNORECASE,
+)
+_EXPLICIT_COVER_TITLE = re.compile(
+    r"\b(?:кавер[\s-]+(?:групп[аы]|концерт|бэнд|шоу)|трибь?ют[\s-]+концерт|"
+    r"tribute\s+to|cover[\s-]+(?:band|concert|show))\b", re.IGNORECASE,
+)
+
+
+def is_cover_concert(title, category=None, main_category_id=None):
+    """Require cover wording in the title and a concert context."""
+    title = title or ''
+    if not _COVER_TITLE.search(title):
+        return False
+    category_id = resolve_category_id(main_category_id, category, title)
+    return category_id == 1 or (category_id in (None, 2) and bool(_EXPLICIT_COVER_TITLE.search(title)))
+
+
+def publication_priority(score, score_breakdown, title, category=None, main_category_id=None):
+    """Rank editorial work without changing the stored score or API eligibility."""
+    bd = parse_breakdown(score_breakdown) or {}
+    editorial = bd.get('editorial')
+    rating = rating_value(editorial.get('score')) if isinstance(editorial, dict) else None
+    bonus = rating_bonus(rating)
+    # Stored rating_adjustment already includes the small AI bonus. Upgrade only
+    # that part; leave manual adjustments and technical scoring as they are.
+    old_bonus_in_score = rating_value(bd.get('total')) is not None and 'rating_adjustment' in bd
+    priority = (score or 0) + (2 if old_bonus_in_score else 3) * bonus
+    if is_cover_concert(title, category, main_category_id):
+        priority -= 10 if rating is not None and rating >= 90 else 20
+    return priority
+
 def editorial_adjustment(breakdown):
     """Small independent AI and user adjustments; never accumulate."""
     editorial = breakdown.get('editorial') or {}

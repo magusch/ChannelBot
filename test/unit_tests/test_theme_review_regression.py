@@ -358,3 +358,48 @@ def test_digest_prep_uses_source_and_drops_conflict(monkeypatch):
     assert out[0]["address"] == "Updated"
     assert out[0]["from_date"].day == 3
     assert out[0]["to_date"].hour == 15
+
+
+def test_editorial_review_prefers_distinctive_and_skips_filler(review_setup, monkeypatch):
+    call = _mock_review(monkeypatch, _response([
+        {"ref": 1, "fit": "yes", "priority": "low"},
+        {"ref": 2, "fit": "yes", "priority": "normal"},
+        {"ref": 3, "fit": "yes", "priority": "high"},
+    ]))
+    result = theme_post._review_theme_pool(
+        {"name": "Выходные"}, {"selection": "feed"}, review_setup,
+    )
+    assert [row["id"] for row in result] == [103, 102]
+    assert "кавер/трибьют" in call.call_args.args[1]
+    assert "Лучше короткая сильная подборка" in call.call_args.args[1]
+
+
+def test_broad_digest_can_be_shorter_but_theme_minimum_preserved():
+    fs = {"name": "Выходные", "filter_params": {
+        "selection": "feed", "min_events": 5, "min_total": 6, "shown": 14,
+    }}
+    params = theme_post._theme_params(fs)
+    assert params["shown"] == 14
+    assert theme_post._enough_events([{}, {}, {}], [], params)
+    assert not theme_post._enough_events([{}, {}], [], params)
+    fs["filter_params"]["selection"] = "semantic"
+    assert not theme_post._enough_events([{}, {}, {}], [], theme_post._theme_params(fs))
+
+
+def test_weekend_title_override_expires_and_does_not_change_window():
+    from datetime import date
+    fs = {"id": 11, "name": "Выходные", "filter_params": {
+        "selection": "feed", "range": "this_weekend",
+        "seasonal_title": {"from": "2026-12-31", "to": "2027-01-10", "name": "Каникулы"},
+    }}
+    params = theme_post._theme_params(fs)
+    for publication, expected_window in (
+        (date(2026, 12, 31), (date(2027, 1, 2), date(2027, 1, 3))),
+        (date(2027, 1, 7), (date(2027, 1, 9), date(2027, 1, 10))),
+    ):
+        assert theme_post.window_for(params, publication) == expected_window
+        display = theme_post._seasonal_theme_title(fs, params, publication)
+        assert display["name"] == "Каникулы"
+        assert display["id"] == 11 and fs["name"] == "Выходные"
+    assert theme_post._seasonal_theme_title(fs, params, date(2027, 1, 14)) is fs
+    assert theme_post._seasonal_theme_title(fs, params, date(2026, 12, 24)) is fs

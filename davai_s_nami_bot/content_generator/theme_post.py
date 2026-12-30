@@ -137,6 +137,11 @@ def _theme_params(filter_set):
             raw = {}
     params = dict(DEFAULT_THEME_PARAMS)
     params.update(raw or {})
+    # A broad digest may be short rather than padded with low-interest items.
+    # Keep stricter existing minima for narrow thematic selections.
+    if str(params.get("selection") or "semantic").lower() == "feed":
+        params["min_events"] = min(int(params["min_events"]), 3)
+        params["min_total"] = min(int(params.get("min_total") or 0), 3)
     if not params["semantic_query"]:
         params["semantic_query"] = (
             filter_set.get("description") or filter_set.get("name") or ""
@@ -563,6 +568,22 @@ def window_for(params, target_date):
     return date_from, date_to
 
 
+def _seasonal_theme_title(filter_set, params, target_date):
+    """A date-scoped title override; the filter ID/window and recurrence are unchanged."""
+    override = params.get("seasonal_title")
+    if not isinstance(override, dict) or not str(override.get("name") or "").strip():
+        return filter_set
+    try:
+        first = datetime.fromisoformat(override["from"]).date()
+        last = datetime.fromisoformat(override["to"]).date()
+    except (KeyError, TypeError, ValueError):
+        return filter_set
+    date_from, date_to = window_for(params, target_date)
+    if date_from and date_to and first <= date_from <= date_to <= last:
+        return {**filter_set, "name": str(override["name"]).strip()}
+    return filter_set
+
+
 def _pick_shown(pool, params):
     """The events the post will describe, spread across the days in the window."""
     limit = int(params["shown"])
@@ -881,7 +902,7 @@ def _review_theme_pool(filter_set, params, pool, verify_named=False):
         rows = json.loads(text)["events"]
         if not isinstance(rows, list) or len(rows) != len(pool):
             raise ValueError("review did not cover the pool")
-        verdicts = {}
+        verdicts, priorities = {}, {}
         for row in rows:
             ref = row["ref"]
             fit = row["fit"]
@@ -895,6 +916,8 @@ def _review_theme_pool(filter_set, params, pool, verify_named=False):
                 fit = "unsure"
             verdicts[ref] = fit
             row["fit"] = fit
+            priority = row.get("priority", "normal")
+            priorities[ref] = priority if priority in ("high", "normal", "low") else "normal"
         if len(verdicts) != len(pool):
             raise ValueError("review did not cover the pool")
     except Exception as exc:
@@ -905,12 +928,20 @@ def _review_theme_pool(filter_set, params, pool, verify_named=False):
         ordered = [event for i, event in enumerate(pool, 1) if verdicts[i] != "no"]
         log.info("Digest final fact review: %s/%s sources available", source_count, len(pool))
     elif broad:
-        ordered = [pool[row["ref"] - 1] for row in rows if row["fit"] != "no"]
+        # Keep the editor's model order within each tier. Low-interest items
+        # remain in the main API, not in the featured digest's filler.
+        ordered = [pool[row["ref"] - 1] for priority in ("high", "normal")
+                   for row in rows if row["fit"] != "no"
+                   and priorities[row["ref"]] == priority]
     else:
         ordered = [
-            event for fit in ("yes", "unsure")
-            for i, event in enumerate(pool, 1) if verdicts[i] == fit
+            event for fit in ("yes", "unsure") for priority in ("high", "normal")
+            for i, event in enumerate(pool, 1)
+            if verdicts[i] == fit and priorities[i] == priority
         ]
+    if not verify_named:
+        log.info("Theme editorial priorities: %s",
+                 {p: list(priorities.values()).count(p) for p in ("high", "normal", "low")})
     counts = {fit: list(verdicts.values()).count(fit) for fit in ("yes", "no", "unsure")}
     rejected = [pool[i - 1].get("id") for i, fit in verdicts.items() if fit == "no"]
     log.info(
@@ -1339,6 +1370,7 @@ def build_theme_post(
     params = _theme_params(filter_set)
     if not params["semantic_query"]:
         return {"status": "empty_theme", "filter_set_id": filter_set["id"]}
+    filter_set = _seasonal_theme_title(filter_set, params, target_date)
 
     recent_ids = crud.get_recently_used_event_ids(
         last_selections=int(params["cooldown_selections"])

@@ -7,7 +7,7 @@ import pytest
 from davai_s_nami_bot.scoring import (
     calculate_score, apply_taste_to_breakdown, parse_breakdown,
     merge_editorial_result, routing_locked, can_return_to_channel, editorial_adjustment,
-    has_source_conflict,
+    has_source_conflict, is_cover_concert, publication_priority,
 )
 from davai_s_nami_bot import crud
 from davai_s_nami_bot.content_generator import services
@@ -86,6 +86,77 @@ def event_row(idx, **overrides):
                   to_date=now+timedelta(days=5, hours=2), score_breakdown={})
     fields.update(overrides)
     return Events2Posts(**fields)
+
+
+
+@pytest.mark.parametrize('title,category,category_id,expected', [
+    ('Кавер-концерт: песни Кино', 'Концерты', 1, True),
+    ('Трибьют Кино', 'Концерты', 1, True),
+    ('Кавер-концерт: песни Кино', None, None, True),
+    ('A Night with a Cover Band', None, None, True),
+    ('Трибьют Тарковскому', 'Кино', 3, False),
+    ('Лекция о каверах', 'Лекции', 4, False),
+    ('Концерт группы «Каверна»', 'Концерты', 1, False),
+    ('Авторский концерт', 'Концерты', 1, False),
+])
+def test_cover_demotion_needs_title_and_music_context(title, category, category_id, expected):
+    assert is_cover_concert(title, category, category_id) is expected
+
+
+def test_publication_priority_upgrades_existing_bonus_once_and_keeps_eligibility():
+    good = {'total': 76, 'rating_adjustment': 5, 'editorial': {'score': 96},
+            'routing': {'reason': 'capacity'}}
+    plain = {'total': 85, 'rating_adjustment': -2, 'editorial': {'score': 55}}
+    assert publication_priority(76, good, 'Авторский концерт', main_category_id=1) == 86
+    assert publication_priority(85, plain, 'Лекция', main_category_id=4) == 81
+    assert publication_priority(76, good, 'Трибьют Pink Floyd', main_category_id=1) == 76
+    assert publication_priority(76, {}, 'Трибьют Pink Floyd', main_category_id=1) == 56
+    assert can_return_to_channel('OnlyApi', 76, good)
+    assert good['total'] == 76
+
+
+def test_prepare_prefers_high_priority_without_missing_deadline_or_starving_oldest(db_session_fixture):
+    now = datetime.now(timezone.utc)
+    db = db_session_fixture
+    db.add_all([
+        event_row(8010, score=40, post_date=now + timedelta(hours=1)),  # public slot is imminent
+        event_row(8011, score=85, title='Авторский концерт', main_category_id=1),
+        event_row(8012, score=80, title='Перформанс', main_category_id=9),
+        event_row(8013, score=92, title='Трибьют Queen', main_category_id=1),
+        event_row(8014, score=59, explored_date=now - timedelta(days=20)),
+        event_row(8015, score=83, title='Музыкальный фестиваль', main_category_id=6),
+        event_row(8016, score=100, score_breakdown={'fact_check': {'status': 'conflict'}}),
+        event_row(8017, score=100, status='OnlyApi'),
+    ])
+    # Rows with no recorded arrival date would otherwise use the legacy ID fallback.
+    for row in db.new:
+        if not row.explored_date:
+            row.explored_date = now - timedelta(days=1)
+    db.commit()
+
+    assert [e['id'] for e in crud.get_unprepared_events(db=db, limit=5)] == [8010, 8011, 8015, 8012, 8014]
+    assert [e['id'] for e in crud.get_unprepared_events(db=db, limit=1, statuses=('OnlyApi',), queue_head=0)] == [8017]
+    assert db.get(Events2Posts, 8013).status == 'ReadyToPost'
+
+
+def test_channel_schedule_uses_editorial_priority_without_revoking_api_access():
+    now = datetime(2027, 1, 2, 6, tzinfo=timezone.utc)
+    start = now + timedelta(days=1, hours=6)
+    rows = [
+        event_row(8051, score=85, is_ready=True, from_date=start, to_date=start+timedelta(hours=2),
+                  title='Лекция', main_category_id=4,
+                  score_breakdown={'total': 85, 'rating_adjustment': -2, 'editorial': {'score': 55}}),
+        event_row(8052, score=76, is_ready=True, from_date=start, to_date=start+timedelta(hours=2),
+                  title='Авторский концерт', main_category_id=1,
+                  score_breakdown={'total': 76, 'rating_adjustment': 5, 'editorial': {'score': 96}}),
+        event_row(8053, score=96, is_ready=True, from_date=start, to_date=start+timedelta(hours=2),
+                  title='Трибьют Queen', main_category_id=1,
+                  score_breakdown={'total': 96, 'rating_adjustment': 3, 'editorial': {'score': 80}}),
+    ]
+    plan = crud._channel_schedule_plan(rows, [(-1, -1, time(13))],
+                                      {'protect_first': 0, 'horizon_days': 1, 'editorial_slots': True}, now)
+    assert [event['id'] for event in plan['assignments']] == [8052]
+    assert {event['id']: event['status'] for event in plan['changes']} == {8051: 'OnlyApi', 8053: 'OnlyApi'}
 
 
 def test_digest_records_provenance_without_overriding_manual_choice(db_session_fixture):
