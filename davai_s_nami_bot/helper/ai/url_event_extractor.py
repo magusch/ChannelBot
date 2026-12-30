@@ -118,16 +118,25 @@ def fetch_page(url: str, timeout: float = 15) -> tuple:
     raise FetchError("too_many_redirects")
 
 
-def editorial_source_excerpt(url: str) -> str:
-    """Read one supported source page without invoking the URL extractor's AI."""
+def editorial_source_context(url: str, event=None):
+    """Fetch once; use only a supported event page for a verified timing correction."""
     try:
         if not page_event.editorial_source_host(url):
-            return ""
+            return "", None
         final_url, html = fetch_page(url, timeout=4)
-        return page_event.page_digest(html, final_url, max_chars=3500)[:3500]
+        if not page_event.editorial_source_host(final_url):
+            return "", None
+        excerpt = page_event.page_digest(html, final_url, max_chars=3500)[:3500]
+        proof = (page_event.verified_session_end(event, html)
+                 if event and url.rstrip("/") == final_url.rstrip("/") else None)
+        return excerpt, proof
     except (FetchError, requests.RequestException, ValueError) as exc:
         log.info("Editorial source unavailable: %s", type(exc).__name__)
-        return ""
+        return "", None
+
+
+def editorial_source_excerpt(url: str) -> str:
+    return editorial_source_context(url)[0]
 
 
 def _parser_call(key: str, url: str):

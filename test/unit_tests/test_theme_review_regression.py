@@ -274,3 +274,87 @@ def test_review_uses_claude_digest_model(review_setup, monkeypatch):
 
     assert [event['id'] for event in result] == [102, 103]
     assert create.call_args.kwargs['model'] == 'claude-test'
+
+
+def test_final_fact_review_checks_all_named_sources_including_telegram(review_setup, monkeypatch):
+    for event in review_setup:
+        event["url"] = f"https://afisha.yandex.ru/event/{event['id']}"
+        event["price_int"] = 500
+    review_setup.append({"id": 104, "source": "telegram", "title": "Локальная лекция",
+                         "url": "https://t.me/venue/1", "full_text": "<b>2 января</b> в 14:30"})
+    source = Mock(return_value="Сеанс 2 января в 12:00")
+    monkeypatch.setattr(theme_post, "editorial_source_excerpt", source)
+    call = _mock_review(monkeypatch, _response([
+        {"ref": 4, "fit": "yes"}, {"ref": 3, "fit": "unsure"},
+        {"ref": 2, "fit": "no"}, {"ref": 1, "fit": "yes"},
+    ]))
+    result = theme_post._review_theme_pool({"name": "Выходные"}, {}, review_setup, True)
+    assert [e["id"] for e in result] == [101, 103, 104]
+    assert source.call_count == 3
+    prompt = call.call_args.args[1]
+    assert "именно тот сеанс" in prompt
+    assert "2 января  в 14:30" in prompt or "2 января в 14:30" in prompt
+
+def test_final_fact_review_missing_source_does_not_claim_verification(review_setup, monkeypatch):
+    for event in review_setup:
+        event["url"] = "https://afisha.yandex.ru/event/123"
+    monkeypatch.setattr(theme_post, "editorial_source_excerpt", lambda url: "")
+    ai = Mock(side_effect=AssertionError("no evidence, no extra AI call"))
+    monkeypatch.setattr(theme_post, "AIHelper", ai)
+    assert theme_post._review_theme_pool({"name": "Выходные"}, {}, review_setup, True) is review_setup
+    ai.assert_not_called()
+
+
+def test_final_conflict_is_not_saved_in_digest_pool(review_setup, monkeypatch):
+    for event in review_setup:
+        event["url"] = f"https://afisha.yandex.ru/event/{event['id']}"
+    params = {"semantic_query": "выходные", "format": "rich", "shown": 2,
+              "tail": 1, "min_events": 1, "min_total": 1}
+    monkeypatch.setattr(theme_post.crud, "get_filter_set_by_id", lambda _: {
+        "id": 1, "name": "Выходные", "filter_params": params,
+    })
+    monkeypatch.setattr(theme_post.crud, "get_recently_used_event_ids", lambda **kwargs: set())
+    monkeypatch.setattr(theme_post, "_blocked_places", lambda params: set())
+    monkeypatch.setattr(theme_post, "select_theme_events",
+                        lambda *args, **kwargs: (review_setup[:2], review_setup))
+    def review(filter_set, params, pool, verify_named=False):
+        return [event for event in pool if event["id"] != 102] if verify_named else pool
+    monkeypatch.setattr(theme_post, "_review_theme_pool", review)
+    monkeypatch.setattr(theme_post, "_prepare_named_events", lambda shown, tail, params: (shown, tail))
+    monkeypatch.setattr(theme_post, "_recent_intros", lambda: [])
+    monkeypatch.setattr(theme_post, "theme_webapp_url", lambda *args: "")
+    monkeypatch.setattr(theme_post.crud, "create_event_selection", lambda *args: {"id": 55})
+    save = Mock()
+    monkeypatch.setattr(theme_post.crud, "add_selected_events", save)
+    render = Mock(return_value=("Текст", [], [review_setup[0], review_setup[2]]))
+    monkeypatch.setattr(theme_post, "render_rich_post", render)
+    monkeypatch.setattr(theme_post, "_post_buttons", lambda *args: [])
+    monkeypatch.setattr(theme_post, "_finish_theme_post", lambda **kwargs: kwargs["result_base"])
+    result = theme_post.build_theme_post(filter_set_id=1)
+    assert result["status"] == "ok"
+    assert 102 not in result["shown_ids"]
+    assert [event["id"] for event in save.call_args.args[1]] == [101, 103]
+    assert 102 not in [event["id"] for event in render.call_args.args[3] + render.call_args.args[4]]
+
+def test_digest_prep_uses_source_and_drops_conflict(monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+    from davai_s_nami_bot.content_generator import theme_post
+    from davai_s_nami_bot import celery_tasks
+    shown = [{"id": 1, "from_date": datetime(2027, 1, 2, 14)},
+             {"id": 2, "from_date": datetime(2027, 1, 2, 15)}]
+    fresh = dict(shown[0], from_date=datetime(2027, 1, 3, 14), address="Updated",
+                 to_date=datetime(2027, 1, 3, 15))
+    monkeypatch.setattr(theme_post.dsn_crud, "get_unprepared_events_by_ids",
+                        lambda ids, only_unprepared=True: shown if only_unprepared else [fresh])
+    prepare = Mock(side_effect=lambda row, **kw: row)
+    monkeypatch.setattr(celery_tasks.ai_update_event, "run", prepare)
+    monkeypatch.setattr(celery_tasks, "update_event", lambda data, eid:
+                        {"event_id": eid} if eid == 1 else {"event_id": eid, "message": "source_conflict"})
+    out, _ = theme_post._prepare_named_events(shown, [], {"prepare_in_post": 2})
+    assert prepare.call_count == 2
+    assert prepare.call_args.kwargs == {"task": "api", "verify_source": True}
+    assert [e["id"] for e in out] == [1]
+    assert out[0]["address"] == "Updated"
+    assert out[0]["from_date"].day == 3
+    assert out[0]["to_date"].hour == 15

@@ -305,7 +305,7 @@ def _jsonld_price(offers) -> Tuple[Optional[str], Optional[int]]:
     return (f"от {low}₽" if len(set(prices)) > 1 else f"{low}₽"), low
 
 
-def jsonld_events(html: str, *, include_offer_links: bool = False) -> List[dict]:
+def jsonld_events(html: str, *, include_offer_links: bool = False, timing_proof: bool = False) -> List[dict]:
     """schema.org Event objects from JSON-LD blocks, normalized to our fields."""
     soup = BeautifulSoup(html, "lxml")
     events = []
@@ -333,6 +333,10 @@ def jsonld_events(html: str, *, include_offer_links: bool = False) -> List[dict]
                     "url": _text(node.get("url")),
                 }
             )
+            if timing_proof:
+                events[-1]["timing"] = {
+                    key: node.get(key) for key in ("startDate", "endDate", "duration", "eventStatus")
+                }
             if include_offer_links:
                 offer_links = {
                     _text(offer.get("url"))
@@ -342,6 +346,104 @@ def jsonld_events(html: str, *, include_offer_links: bool = False) -> List[dict]
                 if len(offer_links) == 1:
                     events[-1]["ticket_url"] = offer_links.pop()
     return [e for e in events if e["from_date"]]
+
+
+def _yandex_single_start(html, timestamp):
+    """A day-level Yandex JSON-LD placeholder is never a start time on its own."""
+    def walk(node):
+        if isinstance(node, dict):
+            yield node
+            for value in node.values():
+                yield from walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from walk(value)
+
+    starts, sessions = [], set()
+    prefix = "window['__APOLLO_STATE__'] = "
+    soup = BeautifulSoup(html, "lxml")
+    for script in soup.find_all("script"):
+        text = (script.string or "").strip()
+        if not text.startswith(prefix):
+            continue
+        try:
+            state, _ = json.JSONDecoder().raw_decode(text[len(prefix):].lstrip())
+            for node in walk(state):
+                regularity = node.get("regularity")
+                if isinstance(regularity, dict) and regularity.get("singleShowtime"):
+                    if not any(node.get(k) is False for k in ("isMultiSession", "hasMultiSession", "multiSession")):
+                        return None
+                    starts.append(timestamp(regularity["singleShowtime"]))
+                if node.get("__typename") == "ScheduleSession":
+                    sessions.add(timestamp(node.get("datetime")))
+        except (ValueError, RecursionError):
+            return None
+    return starts[0] if len(starts) == 1 and starts[0] and sessions == {starts[0]} else None
+
+
+def verified_session_end(event, html):
+    """A conservative correction from the *same* source occurrence, never an AI date."""
+    def timestamp(raw):
+        if isinstance(raw, datetime.datetime):
+            raw = raw.isoformat()
+        if not isinstance(raw, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+            return None
+        try:
+            dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return (dt if dt.tzinfo else dt.replace(tzinfo=MSK)).astimezone(MSK)
+
+    def words(raw):
+        return " ".join(re.findall(r"[^\W_]+", str(raw or "").casefold()))
+
+    start, old = timestamp(event.get("from_date")), timestamp(event.get("to_date"))
+    title = words(event.get("title"))
+    addresses = [f" {words(event.get(k))} " for k in ("address", "source_address")]
+    if not start or not title or not old:
+        return None
+    matches = []
+    occurrences = jsonld_events(html, timing_proof=True)
+    for item in occurrences:
+        timing = item["timing"]
+        if words(item.get("title")) != title:
+            continue
+        source_start = timestamp(timing["startDate"])
+        day_placeholder = (
+            source_start and source_start.time() == datetime.time() and
+            source_start.date() == start.date() and source_start == timestamp(timing["endDate"])
+        )
+        if day_placeholder and len(occurrences) == 1 and item.get("url") == event.get("url") and (
+            editorial_source_host(event["url"]) == "afisha.yandex.ru"
+        ):
+            # Yandex represents the calendar date as a zero-length midnight slot.
+            # Its separate, single schedule instance must agree with this row.
+            if _yandex_single_start(html, timestamp) != start:
+                return None
+            timing = {**timing, "endDate": None}
+        elif source_start != start:
+            continue
+        venue = [words(item.get(k)) for k in ("place", "address")]
+        if not any(v and f" {v} " in addr for v in venue for addr in addresses):
+            # If there are multiple otherwise matching rows, never guess a venue.
+            return None
+        if timing["eventStatus"] and not str(timing["eventStatus"]).endswith("EventScheduled"):
+            return None
+        end = timestamp(timing["endDate"])
+        duration = re.fullmatch(r"PT(?:(\d{1,2})H)?(?:(\d{1,3})M)?", str(timing["duration"] or ""))
+        if duration and any(duration.groups()):
+            computed = start + datetime.timedelta(hours=int(duration[1] or 0), minutes=int(duration[2] or 0))
+            if end and end != computed:
+                return None
+            if not end and not timing["endDate"]:
+                end = computed
+        if not end or not start < end < start + datetime.timedelta(days=1):
+            return None
+        matches.append(end)
+    if len(matches) != 1 or matches[0] == old:
+        return None
+    return {"source": event["url"], "start": start.isoformat(), "previous": old.isoformat(),
+            "end": matches[0].isoformat(), "evidence": "schema.org/Event"}
 
 
 def meta_image(html: str) -> Optional[str]:

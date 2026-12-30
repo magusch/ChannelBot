@@ -1125,6 +1125,7 @@ def _prep_event_dicts(rows):
             field: getattr(event, field) for field in _default_event_fields(Events2Posts)
         }
         if event.place:
+            event_data["source_address"] = event.address
             event_data["address"] = (
                 f"{event.place.place_name}, {event.place.place_address}, "
                 f"м.{event.place.place_metro}"
@@ -1163,6 +1164,23 @@ def get_channel_editorial_backfill(db, limit: int):
         .all()
     )
     selected = []
+    if limit > 0:
+        # One pre-v2 conflict can use an existing backfill slot, once (even if the
+        # source is unavailable or AI fails). Never consume extra preparation budget.
+        check = event.score_breakdown['fact_check']
+        retry_rows = db.query(event).filter(
+            event.status == 'ReadyToPost', func.nullif(event.post_url, '').is_(None),
+            func.coalesce(event.to_date, event.from_date) > now,
+            check['status'].as_string() == 'conflict',
+            check['review_version'].as_integer().is_(None),
+        ).order_by(event.from_date, event.id).limit(30).with_for_update(skip_locked=True).all()
+        for row in retry_rows:
+            bd = parse_breakdown(row.score_breakdown) or {}
+            if routing_locked(bd) or bd.get('publications') or not editorial_source_host(row.url or ''):
+                continue
+            row.score_breakdown = {**bd, 'fact_check': {**bd['fact_check'], 'review_version': 2}}
+            selected.append(row)
+            break
     for row in rows:
         if routing_locked(row.score_breakdown):
             continue
@@ -1340,9 +1358,29 @@ def delete_events2post_by_event_id(db, event_ids: list[str]):
 
 
 @db_session
-def update_approved_event(db, event_id: int, new_event_data: dict):
+def update_approved_event(db, event_id: int, new_event_data: dict, *, verified_end=None):
     try:
-        event = db.query(Events2Posts).filter(Events2Posts.id == event_id).one()
+        query = db.query(Events2Posts).filter(Events2Posts.id == event_id)
+        if verified_end:
+            # An older worker must not overwrite a newer source/slot or published event.
+            query = query.filter(
+                Events2Posts.url == verified_end['source'],
+                Events2Posts.from_date == datetime.fromisoformat(verified_end['start']),
+                Events2Posts.to_date == datetime.fromisoformat(verified_end['previous']),
+                Events2Posts.status.in_(('ReadyToPost', 'OnlyApi')),
+                func.nullif(Events2Posts.post_url, '').is_(None),
+            ).with_for_update()
+        event = query.one()
+        if verified_end:
+            incoming = parse_breakdown(new_event_data.get('score_breakdown')) or {}
+            check = incoming.get('fact_check') or {}
+            current = parse_breakdown(event.score_breakdown) or {}
+            if check.get('status') != 'ok' or routing_locked(current) or current.get('publications'):
+                return False
+            event.to_date = datetime.fromisoformat(verified_end['end'])
+            new_event_data = {**new_event_data, 'url': event.url, 'score_breakdown': {
+                **incoming, 'fact_check': {**check, 'correction': verified_end},
+            }}
         if 'score_breakdown' in new_event_data:
             incoming = parse_breakdown(new_event_data['score_breakdown']) or {}
             current = dict(parse_breakdown(event.score_breakdown) or {})
@@ -4175,6 +4213,8 @@ def auto_promote_high_score_events(
             EventsNotApproved.from_date > msk_now,
             EventsNotApproved.status.in_(['new', 'extracted']),
             EventsNotApproved.source != 'TG',
+            # Collected Telegram events use the separate, embedding-gated OnlyApi route.
+            ~_telegram_promotion_source(),
             # Social networks require a higher score
             or_(
                 ~EventsNotApproved.source.in_(_social_sources),
@@ -4212,7 +4252,101 @@ def has_known_category(
     return cat_id is not None and cat_id != UNCATEGORIZED_CATEGORY_ID
 
 
-def _promote_not_approved(db, candidates, status: str) -> List[int]:
+def _telegram_promotion_source():
+    # The collector uses TG- plus a 24-character digest. Keep legacy/manual
+    # Telegram imports on their existing moderation path.
+    return and_(
+        EventsNotApproved.source == "telegram",
+        EventsNotApproved.event_id.isnot(None),
+        EventsNotApproved.event_id.like("TG-" + "_" * 24),
+    )
+
+
+def _pending_telegram_promotion(db):
+    return db.query(EventsNotApproved).filter(
+        _telegram_promotion_source(),
+        EventsNotApproved.status == "new",
+        EventsNotApproved.from_date > datetime.now(timezone.utc),
+        func.length(func.trim(EventsNotApproved.title)) > 0,
+    )
+
+
+@db_session
+def get_telegram_promotion_ids(db, limit: int = 50) -> List[int]:
+    """Old and newly extracted candidates, nearest occurrence first."""
+    return [
+        row.id
+        for row in _pending_telegram_promotion(db)
+        .with_entities(EventsNotApproved.id)
+        .order_by(EventsNotApproved.from_date, EventsNotApproved.id)
+        .limit(max(0, min(50, int(limit))))
+        .all()
+    ]
+
+
+@db_session
+def promote_telegram_candidates(db, ids: List[int], embedding_model: str) -> List[int]:
+    """Only expose current-model, embedded candidates to the normal dedup gates."""
+    if not ids or not embedding_model:
+        return []
+    rows = (
+        _pending_telegram_promotion(db)
+        .filter(
+            EventsNotApproved.id.in_(ids),
+            EventsNotApproved.embedding.isnot(None),
+            EventsNotApproved.embedding_model == embedding_model,
+        )
+        .order_by(EventsNotApproved.score.desc().nullslast(), EventsNotApproved.id)
+        .with_for_update(skip_locked=True)
+        .all()
+    )
+    return _promote_not_approved(db, rows, "OnlyApi", routing_reason="telegram_digest")
+
+
+def _telegram_same_session_id(db, data):
+    """Catch exact-occurrence reposts also when the canonical event has no vector."""
+    from .helper.telegram_candidates import channel_handle
+    from .scoring import normalize_title_tokens
+
+    start = data.get("from_date")
+    title = data.get("title") or ""
+    core = normalize_title_tokens(title)
+    if not start or not core:
+        return None
+    channel = channel_handle(data.get("url"))
+    place = data.get("place_id")
+    filters = []
+    if place:
+        filters.append(Events2Posts.place_id == place)
+    if channel:
+        filters.append(Events2Posts.source == "telegram")
+    if not filters:
+        return None
+
+    rows = (
+        db.query(Events2Posts.id, Events2Posts.title, Events2Posts.url, Events2Posts.place_id)
+        .filter(
+            Events2Posts.status.in_(("Posted", "ReadyToPost", "OnlyApi")),
+            Events2Posts.from_date == start,
+            or_(*filters),
+        )
+        .order_by(Events2Posts.id)
+        .all()
+    )
+    numbers = re.findall(r"\d+", title)
+    for row in rows:
+        same_venue = place and row.place_id == place
+        same_channel = (
+            channel and channel_handle(row.url) == channel
+            and not (place and row.place_id and row.place_id != place)
+        )
+        if (same_venue or same_channel) and normalize_title_tokens(row.title) == core:
+            if re.findall(r"\d+", row.title or "") == numbers:
+                return row.id
+    return None
+
+
+def _promote_not_approved(db, candidates, status: str, *, routing_reason=None) -> List[int]:
     """Copy NotApproved rows into Events2Posts with `status`, applying the dedup gates.
 
     Exhibition and embedding duplicates with overlapping dates are marked
@@ -4263,6 +4397,8 @@ def _promote_not_approved(db, candidates, status: str) -> List[int]:
 
     for event in candidates:
         if event.event_id in existing_event_ids:
+            if routing_reason == "telegram_digest":
+                event.status = 'duplicate'
             continue
 
         event_data = {
@@ -4272,6 +4408,10 @@ def _promote_not_approved(db, candidates, status: str) -> List[int]:
         }
         event_data['status'] = status
         event_data['queue'] = queue_value
+        if routing_reason is not None:
+            bd = dict(parse_breakdown(event_data.get('score_breakdown')) or {})
+            bd['routing'] = {'reason': routing_reason}
+            event_data['score_breakdown'] = bd
         queue_value += 2
 
         place_view = _resolve_place_view(db, event_data, place_index)
@@ -4293,6 +4433,14 @@ def _promote_not_approved(db, candidates, status: str) -> List[int]:
         price_int = PostHelper.price_int(event_data.get('price', ''))
         if price_int is not None:
             event_data['price_int'] = price_int
+
+        if routing_reason == "telegram_digest":
+            same_session_id = _telegram_same_session_id(db, event_data)
+            if same_session_id:
+                _enrich_event_from_duplicate(db, same_session_id, event_data)
+                event.status = 'duplicate'
+                existing_event_ids.add(event.event_id)
+                continue
 
         dup_id = find_exhibition_duplicate(
             db=db,
@@ -4506,6 +4654,7 @@ def get_mid_score_events_sample(
         EventsNotApproved.from_date > msk_now,
         EventsNotApproved.status.in_(['new', 'extracted']),
         EventsNotApproved.source != 'TG',
+        ~_telegram_promotion_source(),
     )
     if exclude_telegram:
         query = query.filter(EventsNotApproved.source != "telegram")
@@ -4530,6 +4679,7 @@ def auto_reject_low_score_events(db, max_score: int = 39) -> int:
             EventsNotApproved.from_date > msk_now,
             EventsNotApproved.status.in_(['new', 'extracted']),
             EventsNotApproved.source != 'TG',
+            ~_telegram_promotion_source(),
         )
         .update({'status': 'rejected'}, synchronize_session=False)
     )

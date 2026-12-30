@@ -27,6 +27,7 @@ from ..helper.ai.url_event_extractor import editorial_source_excerpt
 from ..helper.dsn_parameters import DSNParameters
 from ..helper.embeddings import EmbeddingClient, current_embedding_model_label
 from ..helper.page_event import editorial_source_host
+from ..helper.telegram_candidates import plain_text as telegram_plain_text
 from ..settings.settings_loader import settings
 
 log = logging.getLogger(__name__)
@@ -573,6 +574,7 @@ def _pick_shown(pool, params):
 _PREP_FIELDS = (
     "title", "prepared_text", "price", "price_int", "category",
     "main_category_id", "image", "image_upload", "is_ready",
+    "from_date", "to_date", "address", "source_address", "place_id", "url", "ticket_url",
 )
 
 
@@ -594,17 +596,20 @@ def _prepare_named_events(shown, tail, params):
 
     from .. import celery_tasks  # circular: celery_tasks imports this module
 
-    helper = AIHelper(task="api")
     rejected, prepared = set(), set()
     for row in rows:
         try:
-            result = celery_tasks.update_event(helper.new_event_data(row), row["id"]) or {}
+            data = celery_tasks.ai_update_event.run(row, task="api", verify_source=True)
+            result = celery_tasks.update_event(data, row["id"]) or {}
         except Exception as e:
             log.warning(f"Digest prep failed for event {row['id']}: {e}")
-            continue
-        if "rejected" in str(result.get("message", "")):
             rejected.add(row["id"])
-        elif result.get("event_id"):
+            continue
+        if ("rejected" in str(result.get("message", ""))
+                or result.get("message") in ("source_conflict", "conflict_write_skipped")
+                or not result.get("event_id")):
+            rejected.add(row["id"])
+        else:
             prepared.add(row["id"])
     log.info(f"Digest prep: {len(prepared)} prepared, {len(rejected)} rejected of {len(rows)}")
 
@@ -613,9 +618,21 @@ def _prepare_named_events(shown, tail, params):
             r["id"]: r for r in dsn_crud.get_unprepared_events_by_ids(prepared, only_unprepared=False)
         }
         for event in named:
+            latest = fresh.get(event["id"])
+            if latest is None:
+                if event["id"] in prepared:
+                    rejected.add(event["id"])
+                continue
+            old_place = event.get("place_id")
+            event.pop("source_address", None)
             for key in _PREP_FIELDS:
-                if event["id"] in fresh and key in fresh[event["id"]]:
-                    event[key] = fresh[event["id"]][key]
+                if key in latest:
+                    event[key] = latest[key]
+            if event.get("place_id") != old_place:
+                event.pop("place", None)
+            for key in ("from_date", "to_date"):
+                if key in latest:
+                    event[key] = _parse_dt(event.get(key))
     wanted = {int(c) for c in params.get("category_ids") or []}
     unwanted = {int(c) for c in params.get("exclude_category_ids") or []}
 
@@ -797,8 +814,8 @@ def _event_payload(events):
     ]
 
 
-def _review_theme_pool(filter_set, params, pool):
-    """Review every candidate before choosing or saving any of them."""
+def _review_theme_pool(filter_set, params, pool, verify_named=False):
+    """Review the full pool, or verify the final named shortlist against sources."""
     cfg = settings.content_generator or {}
     enabled = params.get(
         "review_enabled", cfg.get("theme_review_enabled", city_context.current_city() == "spb")
@@ -817,27 +834,43 @@ def _review_theme_pool(filter_set, params, pool):
         }
         for i, e in enumerate(pool, 1)
     ]
-    source_budget = 2
+    source_budget = len(pool) if verify_named else 2
+    source_count = 0
     for event, candidate in zip(pool, candidates):
         candidate.update(
-            address=event.get("address") or themes.event_place_name(event),
+            address=event.get("source_address") or event.get("address") or themes.event_place_name(event),
+            place=themes.event_place_name(event),
             dates=themes.fmt_compact_date(event.get("from_date"), event.get("to_date")),
+            starts_at=event.get("from_date"),
+            ends_at=event.get("to_date"),
             price=event.get("price"),
         )
         url = event.get("url") or ""
         host = editorial_source_host(url)
-        if source_budget and host and (host != "afisha.yandex.ru" or (event.get("price_int") or 0) >= 10000):
+        if verify_named and event.get("source") == "telegram":
+            # The collected organizer post is already source evidence. Do not re-fetch it.
+            excerpt = telegram_plain_text(event.get("full_text"))[:3500]
+        elif source_budget and host and (verify_named or host != "afisha.yandex.ru"
+                                        or (event.get("price_int") or 0) >= 10000):
             source_budget -= 1
-            candidate["source_page"] = editorial_source_excerpt(url)
+            excerpt = editorial_source_excerpt(url)
+        else:
+            excerpt = ""
+        if excerpt:
+            candidate["source_page"] = excerpt
+            source_count += 1
+    if verify_named and not source_count:
+        log.info("Digest final fact review: no accessible source excerpts")
+        return pool
     broad = str(params.get("selection") or "semantic").lower() == "feed"
     prompt = theme_prompts.review_contract(
         filter_set["name"], params.get("semantic_query") or "", candidates,
         broad=broad, extra_rules=params.get("review_rules") or "",
-        editorial_checks=True,
+        editorial_checks=True, fact_only=verify_named,
     )
     started = monotonic()
     try:
-        with prompt_context("digest_review"):
+        with prompt_context("digest_fact_review" if verify_named else "digest_review"):
             raw = AIHelper(cfg.get("ai_model_name"), task="digest").generate_text(
                 "Ты редактор афиши. Отвечай только JSON.", prompt,
                 max_tokens=5000, require_complete=True,
@@ -856,14 +889,22 @@ def _review_theme_pool(filter_set, params, pool):
                 raise ValueError("invalid or duplicate review ref")
             if fit not in ("yes", "no", "unsure"):
                 raise ValueError("invalid review verdict")
+            # A final rejection requires actual source evidence, not an AI
+            # assumption based on the stored listing's description.
+            if verify_named and not candidates[ref - 1].get("source_page"):
+                fit = "unsure"
             verdicts[ref] = fit
+            row["fit"] = fit
         if len(verdicts) != len(pool):
             raise ValueError("review did not cover the pool")
     except Exception as exc:
         log.warning("Theme review failed for %r: %s", filter_set.get("name"), exc)
         return None
 
-    if broad:
+    if verify_named:
+        ordered = [event for i, event in enumerate(pool, 1) if verdicts[i] != "no"]
+        log.info("Digest final fact review: %s/%s sources available", source_count, len(pool))
+    elif broad:
         ordered = [pool[row["ref"] - 1] for row in rows if row["fit"] != "no"]
     else:
         ordered = [
@@ -1330,13 +1371,42 @@ def build_theme_post(
     tail_count = max(int(params.get("tail") or 0), 0)
     tail_events = themes.remaining_events(pool, shown, tail_count)
     tail_events = themes.sort_chronologically(tail_events)
+    date_from, date_to = window_for(params, target_date)
+    before_named = {event["id"] for event in list(shown) + list(tail_events)}
     if _enough_events(shown, tail_events, params) and not dry_run:
         shown, tail_events = _prepare_named_events(shown, tail_events, params)
+
+    # Preparation may change the occurrence or flag a source conflict. Don't render
+    # a stale selection or retain a rejected named event in the saved hidden pool.
+    def in_window(event):
+        start = event.get("from_date")
+        end = event.get("to_date") or start
+        if not isinstance(start, datetime):
+            return True  # legacy previews without dates; selection already filtered
+        return not ((date_to and start.date() > date_to)
+                    or (date_from and end.date() < date_from))
+
+    shown = _apply_window_rules([e for e in shown if in_window(e)], params, date_from, date_to)
+    tail_events = _apply_window_rules([e for e in tail_events if in_window(e)], params, date_from, date_to)
+    named = list(shown) + list(tail_events)
+    if named and params.get("final_fact_review", True) and any(
+        editorial_source_host(event.get("url") or "")
+        or event.get("source") == "telegram" for event in named
+    ):
+        verified = _review_theme_pool(filter_set, params, named, True)
+        if verified is None:
+            return {"status": "theme_review_failed", "filter_set_id": filter_set["id"],
+                    "theme": filter_set["name"]}
+        accepted = {event["id"] for event in verified}
+        shown = [event for event in shown if event["id"] in accepted]
+        tail_events = [event for event in tail_events if event["id"] in accepted]
+    rejected = before_named - {event["id"] for event in list(shown) + list(tail_events)}
+    if rejected:
+        pool = [event for event in pool if event["id"] not in rejected]
     # The cooldown reads what the post names, not the hidden pool.
     params = {**params, "posted_ids": [e["id"] for e in list(shown) + list(tail_events)]}
 
     # Same window the selection used — the footer link must filter identically.
-    date_from, date_to = window_for(params, target_date)
     context = {
         "period": themes.period_label(params.get("range"), date_from, date_to),
         "recent_intros": _recent_intros(),

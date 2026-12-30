@@ -34,7 +34,7 @@ from .helper.ai_helper import AIHelper
 from .helper.ai.gemini_event_moderator import GeminiEventModerator as EventModerator
 from .helper.ai.query_analyzer import QueryAnalyzer, format_date_range_ru
 from .helper.ai.raw_text_event_extractor import RawTextEventExtractor
-from .helper.ai.url_event_extractor import UrlEventExtractor, editorial_source_excerpt, fetch_page
+from .helper.ai.url_event_extractor import UrlEventExtractor, editorial_source_context, fetch_page
 from .helper.dsn_parameters import DSNParameters, fetch_and_store_parameters
 from .helper.markdown_v2 import escape_v2, escape_v2_url
 from .helper.embeddings import (
@@ -825,9 +825,27 @@ def ai_update_event(self, event={}, is_new=0, task=None, verify_source=False):
     msk_today = get_msk_today()
     ai_helper = AIHelper(task=task)
 
+    proof = None
     if task == 'channel' or verify_source:
-        event = {**event, 'source_page_excerpt': editorial_source_excerpt(event.get('url') or '')}
+        excerpt, proof = editorial_source_context(event.get('url') or '', event)
+        event = {**event, 'source_page_excerpt': excerpt}
+        if proof:
+            event.update(from_date=proof['start'], to_date=proof['end'])
+            event['source_page_excerpt'] = (
+                f"schema.org/Event: startDate={proof['start']}, endDate={proof['end']}\n{excerpt}"
+            )
     ai_event = ai_helper.new_event_data(event)
+    if proof and ai_event.get('prepared_text'):
+        bd = ai_event.get('score_breakdown') or {}
+        check = bd.get('fact_check') or {}
+        if check.get('status') == 'ok':
+            ai_event['_verified_session_end'] = proof
+        elif check.get('status') != 'conflict':
+            # The proposed time entered the prompt. Never publish its prose on an inconclusive check.
+            ai_event['score_breakdown'] = {**bd, 'fact_check': {
+                'status': 'conflict', 'reason': 'Session end differs; source review was inconclusive.',
+                'review_version': 2,
+            }}
     if is_new == 1:
         ai_event['event_id'] = 'AI-' + str(datetime.today().timestamp())[0:10]
         new_event_tuple = events.Event.from_dict(ai_event)
@@ -1070,6 +1088,7 @@ def embed_unembedded_events(
     provider: str = None,
     min_score: int = None,
     only_future: bool = False,
+    event_ids: list[int] | None = None,
 ):
     """Backfill / refresh embeddings for Events2Posts and EventsNotApproved.
 
@@ -1079,6 +1098,7 @@ def embed_unembedded_events(
     provider: None → uses EMBEDDING_PROVIDER env var (default "gemini"), or pass "openai".
     min_score / only_future: optional filters used by auto_promote_by_score to
     embed exactly the promotion candidates before the dedup gate runs.
+    event_ids additionally scopes a targeted promotion batch to its own rows.
     """
     from sqlalchemy import or_
     from sqlalchemy.orm import joinedload
@@ -1110,6 +1130,8 @@ def embed_unembedded_events(
                     )
                 )
             )
+            if event_ids is not None:
+                query = query.filter(model_cls.id.in_(event_ids))
             if min_score is not None:
                 query = query.filter(model_cls.score >= min_score)
             if only_future:
@@ -1590,6 +1612,7 @@ def update_event(new_event_data, event_id):
     if new_event_data is None:
         return {"message": f"Skipping event {event_id}, no update data"}
 
+    verified_end = new_event_data.pop('_verified_session_end', None)
     has_price_int = 'price_int' in new_event_data
     price_int = new_event_data.get('price_int')
     new_event_data = {k: v for k, v in new_event_data.items() if v is not None}
@@ -1598,6 +1621,7 @@ def update_event(new_event_data, event_id):
         if crud.update_approved_event(event_id, metadata):
             log.info("Event %s held for source conflict", event_id)
             return {"message": "source_conflict", "event_id": event_id}
+        return {"message": "conflict_write_skipped"}
     if has_price_int and (type(price_int) is not int or not 0 <= price_int < 2**31):
         new_event_data['price_int'] = -1
 
@@ -1611,7 +1635,8 @@ def update_event(new_event_data, event_id):
 
     if new_event_data.get('prepared_text'):
         new_event_data['is_ready'] = True
-        if crud.update_approved_event(event_id, new_event_data):
+        proof_args = {'verified_end': verified_end} if verified_end else {}
+        if crud.update_approved_event(event_id, new_event_data, **proof_args):
             crud.remake_event_post(
                 event_id,
                 save=True,
@@ -1973,11 +1998,30 @@ def upload_event_images_to_s3(event_ids: list = []):
 # =============================================================================
 
 
+def _promote_collected_telegram_events():
+    ids = crud.get_telegram_promotion_ids()
+    if not ids:
+        return []
+    try:
+        model_label = current_embedding_model_label()
+        embed_unembedded_events(table="not_approved", limit=len(ids), event_ids=ids)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        log.exception("Telegram promotion deferred: candidate embeddings unavailable")
+        return []
+    promoted = crud.promote_telegram_candidates(ids, model_label)
+    if promoted:
+        upload_event_images_to_s3.apply_async(args=[promoted])
+    return promoted
+
+
 @celery_app.task(soft_time_limit=300, time_limit=330)
 def collect_telegram_candidates() -> dict[str, int]:
-    """Collect Telegram announcements for manual moderation."""
+    """Collect and extract Telegram announcements for the API/digest pool."""
     cfg = settings.escraper_parameters.get('tg') or {}
-    stats = dict(fetched=0, analyzed=0, added=0, failed=0, input_tokens=0, output_tokens=0)
+    stats = dict(fetched=0, analyzed=0, added=0, promoted=0, failed=0,
+                 input_tokens=0, output_tokens=0)
     limit = min(20, max(0, int(cfg.get('max_ai_posts', 20))))
     if not cfg.get('channels') or not cfg.get('enabled', True) or not limit:
         return stats
@@ -2015,11 +2059,7 @@ def collect_telegram_candidates() -> dict[str, int]:
             })
             known_ids.add(post.event_id)
         posts = crud.get_new_telegram_posts(now - timedelta(days=days), limit)
-        if not posts:
-            log.info("Telegram collection for %s: no pending posts; %s",
-                     city_context.current_city(), stats)
-            return stats
-        extractor = RawTextEventExtractor()
+        extractor = RawTextEventExtractor() if posts else None
         for post in posts:
             reference = post['explored_date']
             if reference.tzinfo is None:
@@ -2057,6 +2097,8 @@ def collect_telegram_candidates() -> dict[str, int]:
                     price=item.price or '', price_int=price_int,
                 )
             stats['added'] += crud.complete_telegram_post(post['id'], list(candidates.values()))
+        # Also retry existing candidates when there are no fresh source posts.
+        stats['promoted'] = len(_promote_collected_telegram_events())
         log.info("Telegram collection for %s: %s", city_context.current_city(), stats)
         return stats
     finally:

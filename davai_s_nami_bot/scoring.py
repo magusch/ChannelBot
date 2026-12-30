@@ -718,7 +718,7 @@ def has_source_conflict(raw):
 def merge_editorial_result(event, answer):
     """Keep trusted metadata; a model may supply only its own rating."""
     result = dict(answer)
-    for key in ('status', 'queue', 'post_date', 'post_url', 'manual_transfer', 'manual', 'publications'):
+    for key in ('status', 'queue', 'post_date', 'post_url', 'manual_transfer', 'manual', 'publications', '_verified_session_end'):
         result.pop(key, None)
     bd = dict(parse_breakdown(event.get('score_breakdown')) or {})
     old_adjustment = editorial_adjustment(bd)
@@ -734,8 +734,9 @@ def merge_editorial_result(event, answer):
                 check = {'status': 'conflict', 'reason': reason}
             elif fact_check.get('status') == 'ok':
                 check = {'status': 'ok', 'reason': reason}
-        if check['status'] != 'unknown' or not has_source_conflict(bd):
-            bd['fact_check'] = check
+        if check['status'] == 'unknown' and has_source_conflict(bd):
+            check = dict(bd['fact_check'])
+        bd['fact_check'] = {**check, 'review_version': 2}
     if isinstance(editorial, dict):
         value = rating_value(editorial.get('score'))
         if value is not None:
@@ -764,7 +765,7 @@ def can_return_to_channel(status, score, raw):
     digested = any(p.get('kind') == 'digest' for p in publications)
     routing = bd.get('routing') or {}
     reason = routing.get('reason') if isinstance(routing, dict) else None
-    if reason in ('repeat', 'duplicate'):
+    if reason in ('repeat', 'duplicate', 'telegram_digest'):
         return False
     if digested:
         return editorial['score'] >= 90 and (score or 0) >= 80

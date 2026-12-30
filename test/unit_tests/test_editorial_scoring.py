@@ -144,14 +144,15 @@ def test_manual_source_recheck_in_kazan(monkeypatch):
     from davai_s_nami_bot.city_context import use_city
 
     url = 'https://tatmuseum.ru/events/exhibition/'
-    source = Mock(return_value='Место проведения: Национальный музей.')
+    excerpt = 'Место проведения: Национальный музей.'
+    source = Mock(return_value=(excerpt, None))
     prepare = Mock(return_value={})
-    monkeypatch.setattr(celery_tasks, 'editorial_source_excerpt', source)
+    monkeypatch.setattr(celery_tasks, 'editorial_source_context', source)
     monkeypatch.setattr(celery_tasks, 'AIHelper', Mock(return_value=Mock(new_event_data=prepare)))
     with use_city('kzn'):
         celery_tasks.ai_update_event.run({'url': url}, verify_source=True)
-    source.assert_called_once_with(url)
-    prepare.assert_called_once_with({'url': url, 'source_page_excerpt': source.return_value})
+    source.assert_called_once_with(url, {'url': url})
+    prepare.assert_called_once_with({'url': url, 'source_page_excerpt': excerpt})
 
 
 def test_capacity_routing_respects_manual_marker(db_session_fixture):
@@ -197,3 +198,105 @@ def test_rebalance_dry_run_and_real_slot_selection(db_session_fixture, monkeypat
 def test_quality_thresholds_and_unknown_publication(status, score, editorial, publications, expected):
     bd = {'editorial': {'score': editorial}, 'routing': {'reason': 'capacity'}, 'publications': publications}
     assert can_return_to_channel(status, score, bd) is expected
+
+def _bremen_fixture(**changes):
+    return {
+        "@type": "MusicEvent", "name": "Песни Бременских музыкантов",
+        "startDate": "2027-01-07T11:00:00+03:00", "duration": "PT1H",
+        "location": {"@type": "Place", "name": "Филармония"},
+        **changes,
+    }
+
+
+def _bremen_event():
+    return dict(title="🎶 Песни Бременских музыкантов", url="https://tatfil.ru/event/bremen/",
+                from_date="2027-01-07T11:00:00+03:00", to_date="2027-01-07T14:00:00+03:00",
+                address="Филармония, Павлюхина 73")
+
+
+def _event_html(*sessions):
+    return '<script type="application/ld+json">' + json.dumps(list(sessions)) + '</script>'
+
+
+def test_verified_end_persists_only_for_same_occurrence(monkeypatch, db_session_fixture):
+    from davai_s_nami_bot import celery_tasks
+    from davai_s_nami_bot.helper.ai import url_event_extractor
+
+    old = _bremen_event()
+    other = _bremen_fixture(startDate="2027-02-13T11:00:00+03:00")
+    source = Mock(return_value=(old["url"], _event_html(other, _bremen_fixture())))
+    monkeypatch.setattr(url_event_extractor, 'fetch_page', source)
+    def prepare(event):
+        assert event['to_date'] == "2027-01-07T12:00:00+03:00"
+        return merge_editorial_result(event, {'prepared_text': 'Начало в 11:00', 'from_date': '2099-01-01',
+                    'fact_check': {'status': 'ok', 'reason': 'Сеанс подтверждён.'}})
+    monkeypatch.setattr(celery_tasks, 'AIHelper', Mock(return_value=Mock(new_event_data=prepare)))
+    result = celery_tasks.ai_update_event.run(old, verify_source=True)
+    assert source.call_count == 1
+    proof = result.pop('_verified_session_end')
+    row = event_row(3001, url=old['url'], from_date=datetime.fromisoformat(old['from_date']),
+                    to_date=datetime.fromisoformat(old['to_date']))
+    db_session_fixture.add(row); db_session_fixture.commit()
+    assert crud.update_approved_event(db=db_session_fixture, event_id=row.id, new_event_data=result,
+                                      verified_end=proof)
+    db_session_fixture.commit(); db_session_fixture.refresh(row)
+    assert row.from_date.hour == 11 and row.to_date.hour == 12
+    assert row.score_breakdown['fact_check']['correction']['evidence'] == 'schema.org/Event'
+    assert not crud.update_approved_event(db=db_session_fixture, event_id=row.id, new_event_data=result,
+                                          verified_end=proof)  # stale/replayed proof
+    assert row.to_date.hour == 12
+
+
+@pytest.mark.parametrize('sessions', [
+    [],
+    [_bremen_fixture(startDate="2027-02-13T11:00:00+03:00")],
+    [_bremen_fixture(), _bremen_fixture(duration='PT2H')],
+    [_bremen_fixture(endDate='2027-01-07T15:00:00+03:00')],
+    [_bremen_fixture(duration=None, endDate='2027-01-07')],
+    [_bremen_fixture(eventStatus='https://schema.org/EventCancelled')],
+    [_bremen_fixture(location={'name':'Другая площадка'})],
+])
+def test_ambiguous_or_unverified_session_never_changes_dates(sessions):
+    from davai_s_nami_bot.helper.page_event import verified_session_end
+    assert verified_session_end(_bremen_event(), _event_html(*sessions)) is None
+
+
+def test_model_cannot_supply_timing_proof():
+    assert '_verified_session_end' not in merge_editorial_result({}, {
+        'prepared_text': 'Fake', '_verified_session_end': {'end': '2099-01-01'}
+    })
+
+
+def test_old_conflict_gets_only_one_existing_retry_slot(db_session_fixture):
+    future = datetime.now(timezone.utc) + timedelta(days=3)
+    old_check = {'fact_check': {'status': 'conflict', 'reason': 'сеанс'}}
+    for i in range(3):
+        db_session_fixture.add(event_row(3080+i, url='https://tatfil.ru/concert/',
+            score_breakdown=old_check, from_date=future, to_date=future+timedelta(hours=1)))
+    db_session_fixture.commit()
+    for expected in (3080,3081,3082):
+        rows = crud.get_channel_editorial_backfill(db=db_session_fixture, limit=2)
+        assert [row['id'] for row in rows] == [expected]
+        assert rows[0]['score_breakdown']['fact_check']['status'] == 'conflict'
+        db_session_fixture.commit()  # Next Beat tick opens a new transaction.
+    assert crud.get_channel_editorial_backfill(db=db_session_fixture, limit=2) == []
+
+def test_yandex_midnight_placeholder_needs_exact_single_session():
+    from davai_s_nami_bot.helper.page_event import verified_session_end
+    card = {**_bremen_event(), 'url': 'https://afisha.yandex.ru/kazan/concert/bremen'}
+    placeholder = _bremen_fixture(startDate='2027-01-06T21:00:00Z', endDate='2027-01-06T21:00:00Z',
+                                  url=card['url'])
+    session = '2027-01-07T11:00:00'
+    def html(starts, sessions, multi=False, other_ld=False, url=None):
+        records = [{'isMultiSession':multi,'regularity':{'singleShowtime':s}} for s in starts]
+        records += [{'__typename':'ScheduleSession','datetime':s} for s in sessions]
+        ld = {**placeholder, 'url': url or card['url']}
+        return (_event_html(*([ld, _bremen_fixture(name='Другой зал')] if other_ld else [ld])) +
+                "<script>window['__APOLLO_STATE__'] = " + json.dumps({'nested': records}) + ";</script>")
+    assert verified_session_end(card, html([session], [session]))['end'] == '2027-01-07T12:00:00+03:00'
+    assert verified_session_end(card, html([session], [session, '2027-02-13T18:00:00'])) is None
+    assert verified_session_end(card, html([session], [session], multi=True)) is None
+    assert verified_session_end(card, html([session, session], [session])) is None
+    assert verified_session_end(card, html([session], [session], other_ld=True)) is None
+    assert verified_session_end(card, html([session], [session], url='https://afisha.yandex.ru/other')) is None
+    assert verified_session_end(card, html([session], [])) is None

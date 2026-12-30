@@ -434,23 +434,49 @@ def test_telegram_collection_saves_and_processes_each_post_once(db_session_fixtu
     monkeypatch.setattr(celery_tasks, 'get_msk_today', lambda: now)
     monkeypatch.setattr(celery_tasks.events, 'run_scraper', lambda *args: [post])
     monkeypatch.setattr(celery_tasks, 'RawTextEventExtractor', lambda: extractor)
+    # Production get_db_session commits this operation before promotion selects
+    # candidates, while the nested SQLite test fixture deliberately doesn't.
+    complete = crud_module.complete_telegram_post
+
+    def complete_with_flush(post_id, candidates):
+        count = complete(db, post_id, candidates)
+        db.flush()
+        return count
+
+    monkeypatch.setattr(crud_module, "complete_telegram_post", complete_with_flush)
+    model_label = "test:embedding"
+    embed = MagicMock(return_value=[[1.0, 0.0] for _ in range(2)])
+    monkeypatch.setattr(celery_tasks, "EmbeddingClient", lambda **_: SimpleNamespace(
+        model_label=model_label, embed_batch=embed,
+    ))
+    monkeypatch.setattr(celery_tasks, "current_embedding_model_label", lambda: model_label)
+    # The repo's SQLite fixture doesn't support pgvector's cosine operator.
+    monkeypatch.setattr(crud_module, "find_embedding_duplicate", lambda **_: None)
+    upload = MagicMock()
+    monkeypatch.setattr(celery_tasks.upload_event_images_to_s3, "apply_async", upload)
 
     with city_context.use_city('kzn'):
-        assert celery_tasks.collect_telegram_candidates.run()['added'] == 2
+        first = celery_tasks.collect_telegram_candidates.run()
+        assert (first['added'], first['promoted']) == (2, 2)
         db.flush()
-        assert celery_tasks.collect_telegram_candidates.run()['added'] == 0
+        second = celery_tasks.collect_telegram_candidates.run()
+        assert (second['added'], second['promoted']) == (0, 0)
         rows = db.query(EventsNotApproved).order_by(EventsNotApproved.id).all()
+        events = db.query(Events2Posts).all()
         assert crud_module.get_not_approved_events_for_processing(db) == []
 
-    assert [(row.source, row.status, row.approved, row.city_id) for row in rows] == [
-        ('TG', 'extracted', False, 'kzn'),
-        ('telegram', 'new', False, 'kzn'),
-        ('telegram', 'new', False, 'kzn'),
-    ]
-    assert len({row.event_id for row in rows}) == 3
-    assert all(row.score is not None and row.score_breakdown for row in rows[1:])
-    assert crud_module.parse_breakdown(rows[1].score_breakdown)['repetition_penalty'] == 0
-    original = rows[0]
+    original, = rows
+    assert (original.source, original.status, original.approved, original.city_id) == (
+        'TG', 'extracted', False, 'kzn',
+    )
+    assert {row.title for row in events} == {item.title, second_item.title}
+    assert all((row.source, row.status, row.city_id) == ("telegram", "OnlyApi", "kzn")
+               and row.score is not None and row.embedding_model == model_label
+               and row.score_breakdown["routing"]["reason"] == "telegram_digest"
+               for row in events)
+    assert len({row.event_id for row in [original, *events]}) == 3
+    embed.assert_called_once()
+    upload.assert_called_once_with(args=[[row.id for row in events]])
     assert original.from_date is None
     assert original.to_date == original.explored_date + timedelta(days=3)
     assert (original.post, original.price, original.address) == ('', '', '')
@@ -480,6 +506,97 @@ def test_telegram_auto_promotion_skips_source_messages_and_respects_score(db_ses
         assert {row.event_id for row in db.query(EventsNotApproved).all()} == {
             'TG-channel-123', 'TG-event-second',
         }
+
+
+def test_telegram_promotion_dedup_preserves_reruns_and_city(db_session_fixture, monkeypatch):
+    from davai_s_nami_bot.city_context import use_city
+    from davai_s_nami_bot.scoring import can_return_to_channel
+
+    db = db_session_fixture
+    start = datetime.now(timezone.utc) + timedelta(days=7)
+    model = "test:embedding"
+    semantic = MagicMock(return_value=None)
+    monkeypatch.setattr(crud_module, "find_embedding_duplicate", semantic)
+
+    def candidate(number, title="Концерт «Новая музыка»", **overrides):
+        fields = {
+            "event_id": "TG-" + f"{number:024x}", "title": title, "source": "telegram",
+            "from_date": start, "to_date": start, "status": "new", "score": 35,
+            "url": "https://t.me/channel/1", "ticket_url": "", "embedding": [1.0, 0.0],
+            "embedding_model": model, "category": "Концерты",
+        }
+        return EventsNotApproved(**(fields | overrides))
+
+    with use_city("spb"):
+        other_city = candidate(11)
+        db.add(other_city)
+        db.flush()
+        other_city_id = other_city.id
+    with use_city("kzn"):
+        base, repost, rerun, other, no_vector, stale, rejected, past, raw = [
+            candidate(1),
+            candidate(2, "🎵 Концерт «Новая музыка»", url="https://t.me/channel/2", score=34),
+            candidate(3, from_date=start + timedelta(days=1), to_date=start + timedelta(days=1)),
+            candidate(4, "Выступление «Другая музыка»"),
+            candidate(5, embedding=None, embedding_model=None, score=90),
+            candidate(6, embedding_model="previous"),
+            candidate(7, status="rejected"),
+            candidate(8, from_date=start - timedelta(days=8)),
+            candidate(9, source="TG"),
+        ]
+        db.add_all([base, repost, rerun, other, no_vector, stale, rejected, past, raw])
+        db.flush()
+        batch = crud_module.get_telegram_promotion_ids(db)
+        assert set(batch) == {e.id for e in [base, repost, rerun, other, no_vector, stale]}
+        assert not crud_module.auto_promote_high_score_events(db, min_score=55)
+        assert not crud_module.auto_reject_low_score_events(db, max_score=39)
+        result = crud_module.promote_telegram_candidates(db, batch + [other_city_id], model)
+        db.flush()
+        events = db.query(Events2Posts).all()
+        assert set(result) == {e.id for e in events}
+        assert {e.event_id for e in events} == {base.event_id, rerun.event_id, other.event_id}
+        assert all(e.status == "OnlyApi" and e.city_id == "kzn" for e in events)
+        assert all(not can_return_to_channel("OnlyApi", 99, {
+            **e.score_breakdown, "editorial": {"score": 99}, "publications": [{"kind": "digest"}],
+        }) for e in events)
+        assert repost.status == "duplicate"
+        assert no_vector.status == stale.status == "new"
+        assert semantic.call_count == 3
+
+
+def test_telegram_collection_retries_backlog_without_new_posts(monkeypatch):
+    from types import SimpleNamespace
+    from davai_s_nami_bot import celery_tasks
+
+    lock = MagicMock()
+    lock.acquire.return_value = True
+    monkeypatch.setattr(celery_tasks, "redis_client", MagicMock(lock=MagicMock(return_value=lock)))
+    monkeypatch.setattr(celery_tasks, "settings", SimpleNamespace(
+        escraper_parameters={"tg": {"channels": ["channel"]}},
+        timezone="Europe/Moscow", city_name="Казань",
+    ))
+    monkeypatch.setattr(celery_tasks.events, "run_scraper", lambda *args: [])
+    monkeypatch.setattr(celery_tasks.crud, "find_events_by_event_ids", lambda ids: [])
+    monkeypatch.setattr(celery_tasks.crud, "get_new_telegram_posts", lambda *args: [])
+    monkeypatch.setattr(celery_tasks.crud, "get_telegram_promotion_ids", lambda: [7])
+    monkeypatch.setattr(celery_tasks, "current_embedding_model_label", lambda: "test:current")
+    embedding = MagicMock(side_effect=[RuntimeError("temporary outage"), {"embedded": 1}])
+    write = MagicMock(return_value=[8])
+    upload = MagicMock()
+    monkeypatch.setattr(celery_tasks, "embed_unembedded_events", embedding)
+    monkeypatch.setattr(celery_tasks.crud, "promote_telegram_candidates", write)
+    monkeypatch.setattr(celery_tasks.upload_event_images_to_s3, "apply_async", upload)
+    monkeypatch.setattr(celery_tasks, "RawTextEventExtractor", MagicMock(
+        side_effect=AssertionError("no raw posts should mean no extraction call"),
+    ))
+
+    assert celery_tasks.collect_telegram_candidates.run()["promoted"] == 0
+    write.assert_not_called()
+    upload.assert_not_called()
+    assert celery_tasks.collect_telegram_candidates.run()["promoted"] == 1
+    write.assert_called_once_with([7], "test:current")
+    upload.assert_called_once_with(args=[[8]])
+    assert embedding.call_count == 2
 
 
 # --- get_place_reputation -----------------------------------------------------
