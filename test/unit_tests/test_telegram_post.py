@@ -118,13 +118,14 @@ def test_post_to_telegram_exception_in_send_post(mock_db_session, mock_clients, 
                                                  mock_schedule_posting_tasks, mock_utils, monkeypatch):
     # Test event
     mock_event = MagicMock(spec=Event)
+    mock_event.id = 123
     mock_event.event_id = "EVENT_123"
     mock_event.image = "original_image_path.jpg"
 
     # dsn_site.next_event_to_channel returns the test event
     monkeypatch.setattr(dsn_site, 'next_event_to_channel', lambda: mock_event)
-    # crud.set_status is called when send_post fails — mock it so it doesn't hit DB
-    monkeypatch.setattr(crud, 'set_status', MagicMock())
+    # Marking the claimed event as Error must target its row primary key.
+    monkeypatch.setattr(crud, 'update_event_posting_state', MagicMock())
 
     # Patch Clients class so the instantiated client's send_post raises
     raising_client = MagicMock()
@@ -136,7 +137,7 @@ def test_post_to_telegram_exception_in_send_post(mock_db_session, mock_clients, 
     post_to_telegram()
 
     raising_client.send_post.assert_called_once()
-    crud.set_status.assert_called_once()
+    crud.update_event_posting_state.assert_called_once()
     # finally block always schedules the next run and ships the log
     mock_schedule_posting_tasks.apply_async.assert_called_once()
     mock_dev_channel.send_file.assert_called_once()
